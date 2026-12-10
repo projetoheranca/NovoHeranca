@@ -7,9 +7,9 @@ import { LandingFooter } from "@/components/landing/footer";
 import { LandingHeader } from "@/components/landing/header";
 import { CheckCircle2, AlertTriangle, Gift } from "lucide-react";
 import Link from "next/link";
-import React from 'react';
+import React, { Suspense } from 'react';
 
-export default function LegacyDeliveredPage() {
+function LegacyDeliveredContent() {
   const searchParams = useSearchParams();
   const error = searchParams.get('error');
   const userName = searchParams.get('name');
@@ -58,5 +58,13 @@ export default function LegacyDeliveredPage() {
       </main>
       <LandingFooter />
     </div>
+  );
+}
+
+export default function LegacyDeliveredPage() {
+  return (
+    <Suspense fallback={<div className="flex min-h-screen items-center justify-center bg-background" />}>
+      <LegacyDeliveredContent />
+    </Suspense>
   );
 }

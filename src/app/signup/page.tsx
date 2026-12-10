@@ -1,7 +1,7 @@
 
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import {
@@ -27,7 +27,7 @@ import { pushToDataLayer } from "@/lib/analytics";
 
 import { useSession } from "@/context/session-provider";
 
-export default function SignupPage() {
+function SignupContent() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
@@ -123,7 +123,9 @@ export default function SignupPage() {
              <Link href="/" className="mx-auto mb-4">
                 <Image src="/img/logo1.png" alt="Logo" width={32} height={32} className="icon-glow" />
               </Link>
-            <CardTitle className="text-2xl font-black text-glow">Crie sua Conta</CardTitle>
+            <h1 className="text-2xl font-black leading-none tracking-tight text-glow">
+              Crie sua Conta
+            </h1>
             <CardDescription>
               Crie sua conta gratuita e experimente por 14 dias sem compromisso.
             </CardDescription>
@@ -170,5 +172,22 @@ export default function SignupPage() {
         </form>
       </Card>
     </div>
+  );
+}
+
+export default function SignupPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex min-h-screen items-center justify-center p-4 bg-background">
+          <div className="text-center space-y-3">
+            <h1 className="text-2xl font-black tracking-tight">Crie sua Conta</h1>
+            <Loader2 className="mx-auto h-8 w-8 animate-spin text-primary" />
+          </div>
+        </div>
+      }
+    >
+      <SignupContent />
+    </Suspense>
   );
 }

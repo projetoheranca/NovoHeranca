@@ -69,7 +69,9 @@ export default function LoginPage() {
             <Link href="/" className="mx-auto mb-4">
               <Image src="/img/logo1.png" alt="Logo" width={48} height={48} className="icon-glow" />
             </Link>
-            <CardTitle className="text-2xl font-black text-glow">Acesse sua Conta</CardTitle>
+            <h1 className="text-2xl font-black leading-none tracking-tight text-glow">
+              Acesse sua Conta
+            </h1>
             <CardDescription>Entre no seu cofre digital.</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">

@@ -3,7 +3,6 @@
 
 import type { UserProfile } from "@/lib/types";
 import React, { createContext, useContext, useState, useEffect, ReactNode, useCallback } from "react";
-import { Loader2 } from "lucide-react";
 import { onAuthStateChanged, type User, setPersistence, browserLocalPersistence, type MultiFactorResolver, type Unsubscribe as AuthUnsubscribe } from 'firebase/auth';
 import { auth, database } from "@/firebase/config";
 import { ref, onValue, type Unsubscribe as RtdbUnsubscribe } from "firebase/database";
@@ -89,13 +88,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   return (
     <SessionContext.Provider value={{ session, isLoading, logout, login, mfaResolver, setMfaResolver }}>
-       {isLoading && !mfaResolver ? (
-          <div className="flex h-screen w-full items-center justify-center bg-background">
-            <Loader2 className="h-12 w-12 animate-spin text-primary" />
-          </div>
-        ) : (
-          children
-        )}
+      {children}
     </SessionContext.Provider>
   );
 }
