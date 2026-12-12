@@ -26,6 +26,7 @@ import {
   TreePine,
   ArrowDown,
   Scan,
+  Hand,
 } from 'lucide-react';
 import {
   SIMULATION_GENEALOGICAL_FAMILY,
@@ -54,6 +55,8 @@ type FruitEntry = {
   baseY: number;
   baseZ: number;
   isHovered: boolean;
+  /** 0..1 eased hover amount (animated every frame so hover lift/scale never "pops") */
+  hoverMix: number;
   isGuardian: boolean;
 };
 
@@ -65,14 +68,91 @@ type LineageEntry = {
   eloOrder: number;
 };
 
+/**
+ * Camera flight: the orbit target travels linearly while the camera distance is interpolated
+ * logarithmically (constant perceived zoom speed, like Google Earth), so the destination portrait
+ * stays on screen during the whole flight instead of shooting off-frame.
+ */
 type FlyAnim = {
   startTime: number;
   duration: number;
-  startCam: THREE.Vector3;
-  endCam: THREE.Vector3;
   startTarget: THREE.Vector3;
   endTarget: THREE.Vector3;
+  startDir: THREE.Vector3;
+  endDir: THREE.Vector3;
+  startDist: number;
+  endDist: number;
+  ease: 'inOut' | 'out';
 };
+
+type CameraView = { cam: THREE.Vector3; target: THREE.Vector3 };
+
+/** Imperative bridge between React callbacks and the Three.js camera rig living inside the scene effect */
+type TreeSceneApi = {
+  getHomeView: () => CameraView;
+  getFruitView: (fruitIndex: number) => CameraView | null;
+  zoomBy: (factor: number) => void;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Camera rig constants
+// ---------------------------------------------------------------------------------------------
+const CAMERA_FOV = 40;
+const TAN_HALF_FOV = Math.tan(THREE.MathUtils.degToRad(CAMERA_FOV) / 2);
+/** World Y where the root flare meets the meadow */
+const TREE_BASE_Y = 0;
+/** Fraction (from the bottom of the viewport) where the tree base sits in the home view */
+const TREE_BASE_SCREEN_FRAC_WIDE = 0.186;
+const TREE_BASE_SCREEN_FRAC_PORTRAIT = 0.24;
+/** Fraction (from the bottom of /img/tree-park-bg.jpg) of the sunlit central meadow, between the two stone path bends */
+const MEADOW_ANCHOR_V = 0.195;
+const PARK_IMG_ASPECT = 1920 / 1080;
+const BACKDROP_Z = -14;
+const BACKDROP_BLEED = 1.09;
+/** Portrait card plane size (must match createGenealogicalCardMesh) */
+const CARD_W = 5.5;
+const CARD_H = 3.45;
+/** Orbit pivot bounds: keep the explorer around the oak (never lost in the sky or the park edges) */
+const TARGET_Z_MIN = -1.5;
+const TARGET_Z_MAX = 2.6;
+const TREE_PAN_HALF_X = 30;
+const TREE_PAN_MIN_Y = 0.5;
+const TREE_PAN_MAX_Y = 46;
+/** Camera never passes through the portrait cards (z≈2.3) */
+const CAMERA_Z_MIN = 5.4;
+const CAMERA_MIN_DISTANCE = 5;
+const ZOOM_SMOOTHING = 13;
+const AUTO_ROTATE_SPEED = 0.6;
+const SPARK_Z_MIN = -3.6;
+const SPARK_Z_MAX = 1.7;
+
+function createFlyAnim(
+  startCam: THREE.Vector3,
+  startTarget: THREE.Vector3,
+  endCam: THREE.Vector3,
+  endTarget: THREE.Vector3,
+  duration?: number,
+  ease: FlyAnim['ease'] = 'inOut'
+): FlyAnim {
+  const startOffset = startCam.clone().sub(startTarget);
+  const endOffset = endCam.clone().sub(endTarget);
+  const startDist = Math.max(startOffset.length(), 1e-3);
+  const endDist = Math.max(endOffset.length(), 1e-3);
+  const zoomRatio = Math.abs(Math.log(endDist / startDist));
+  const travel = startTarget.distanceTo(endTarget);
+  const autoDuration = THREE.MathUtils.clamp(560 + zoomRatio * 170 + travel * 7, 560, 1350);
+  return {
+    startTime: performance.now(),
+    duration: duration ?? autoDuration,
+    startTarget: startTarget.clone(),
+    endTarget: endTarget.clone(),
+    startDir: startOffset.normalize(),
+    endDir: endOffset.normalize(),
+    startDist,
+    endDist,
+    ease,
+  };
+}
 
 function drawRoundedRectPath(
   ctx: CanvasRenderingContext2D,
@@ -693,7 +773,7 @@ function createGenealogicalCardMesh(
     img.src = member.avatarUrl;
   }
 
-  const cardGeo = new THREE.PlaneGeometry(5.5, 3.45);
+  const cardGeo = new THREE.PlaneGeometry(CARD_W, CARD_H);
   const cardMat = new THREE.MeshBasicMaterial({
     map: tex,
     transparent: true,
@@ -741,6 +821,7 @@ export function GenealogicalTree3D({
   const [fioShowAllMode, setFioShowAllMode] = useState(false);
   const [fioSurgeKey, setFioSurgeKey] = useState(0);
   const [autoRotateOn, setAutoRotateOn] = useState(false);
+  const [showGestureHint, setShowGestureHint] = useState(true);
 
   // Refs for Three.js scene objects
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -753,6 +834,7 @@ export function GenealogicalTree3D({
   const fruitsRef = useRef<FruitEntry[]>([]);
   const flyAnimRef = useRef<FlyAnim | null>(null);
   const activeFruitIndexRef = useRef<number | null>(null);
+  const sceneApiRef = useRef<TreeSceneApi | null>(null);
 
   const activeFamily = useMemo(() => {
     if (simMode) return SIMULATION_GENEALOGICAL_FAMILY;
@@ -798,16 +880,20 @@ export function GenealogicalTree3D({
   }, [searchQuery, activeFamily]);
 
   const computeTreeCameraFrame = useCallback((aspectRatio: number) => {
-    const safeAspect = Math.max(aspectRatio || 1.6, 0.78);
-    const vFovRad = THREE.MathUtils.degToRad(40);
-    const tanHalfV = Math.tan(vFovRad / 2);
-    // Align tree base (y=0) squarely on the sunlit central park meadow (~19% from bottom, just behind the stone path)
-    // while keeping the full oak crown framed cleanly inside the golden-hour sky between the side trees
-    const fitHeightZ = 69.5 / (2 * tanHalfV);
-    const fitWidthZ = 82.0 / (2 * tanHalfV * safeAspect);
+    const aspectSafe = aspectRatio || 1.6;
+    // Below ~0.7 (tall phones) we let the outer canopy tips crop slightly rather than shrinking the oak to a twig
+    const fitAspect = Math.max(aspectSafe, 0.7);
+    const fitHeightZ = 69.5 / (2 * TAN_HALF_FOV);
+    const fitWidthZ = 82.0 / (2 * TAN_HALF_FOV * fitAspect);
+    const camZ = Math.max(fitHeightZ, fitWidthZ);
+    // Tree base sits at a fixed fraction from the bottom of the viewport (slightly higher on portrait screens,
+    // where the header pills wrap onto the sky), so the oak is always grounded at the same place on screen.
+    const portraitMix = THREE.MathUtils.clamp((1.2 - aspectSafe) / 0.5, 0, 1);
+    const baseFrac = THREE.MathUtils.lerp(TREE_BASE_SCREEN_FRAC_WIDE, TREE_BASE_SCREEN_FRAC_PORTRAIT, portraitMix);
+    const visibleHeightAtTree = 2 * camZ * TAN_HALF_FOV;
     return {
-      targetY: 21.8,
-      camZ: Math.max(fitHeightZ, fitWidthZ),
+      targetY: TREE_BASE_Y + visibleHeightAtTree * (0.5 - baseFrac),
+      camZ,
     };
   }, []);
 
@@ -817,46 +903,28 @@ export function GenealogicalTree3D({
     setShowScrollHint(false);
     const cam = cameraRef.current;
     const ctrl = controlsRef.current;
-    const container = containerRef.current;
-    if (!cam || !ctrl) return;
-    const aspect = (container?.clientWidth || 1000) / (container?.clientHeight || 640) || 1.6;
-    const { targetY, camZ } = computeTreeCameraFrame(aspect);
-    flyAnimRef.current = {
-      startTime: performance.now(),
-      duration: 850,
-      startCam: cam.position.clone(),
-      endCam: new THREE.Vector3(0, targetY, camZ),
-      startTarget: ctrl.target.clone(),
-      endTarget: new THREE.Vector3(0, targetY, 0),
-    };
-  }, [computeTreeCameraFrame]);
+    const api = sceneApiRef.current;
+    if (!cam || !ctrl || !api) return;
+    const home = api.getHomeView();
+    flyAnimRef.current = createFlyAnim(cam.position, ctrl.target, home.cam, home.target);
+  }, []);
 
   const flyToFruit = useCallback((fruitIndex: number) => {
-    const fruit = fruitsRef.current[fruitIndex];
     const cam = cameraRef.current;
     const ctrl = controlsRef.current;
-    if (!fruit || !cam || !ctrl) return;
+    const view = sceneApiRef.current?.getFruitView(fruitIndex);
+    if (!cam || !ctrl || !view) return;
 
     setActiveFruitIndex(fruitIndex);
     activeFruitIndexRef.current = fruitIndex;
     setFioShowAllMode(false);
     setShowScrollHint(true);
+    setShowGestureHint(false);
     setFioSurgeKey((k) => k + 1);
-
-    const targetPos = new THREE.Vector3();
-    fruit.mesh.getWorldPosition(targetPos);
-    const endCamPos = new THREE.Vector3(targetPos.x, targetPos.y, targetPos.z + 5.8);
 
     ctrl.autoRotate = false;
     setAutoRotateOn(false);
-    flyAnimRef.current = {
-      startTime: performance.now(),
-      duration: 900,
-      startCam: cam.position.clone(),
-      endCam: endCamPos,
-      startTarget: ctrl.target.clone(),
-      endTarget: targetPos.clone(),
-    };
+    flyAnimRef.current = createFlyAnim(cam.position, ctrl.target, view.cam, view.target);
   }, []);
 
   const navigateAdjacent = useCallback(
@@ -871,26 +939,8 @@ export function GenealogicalTree3D({
   );
 
   const zoomCamera = useCallback((zoomIn: boolean) => {
-    const cam = cameraRef.current;
-    const ctrl = controlsRef.current;
-    if (!cam || !ctrl) return;
-    const viewDir = new THREE.Vector3().subVectors(cam.position, ctrl.target);
-    const currentDist = viewDir.length();
-    if (currentDist < 0.001) return;
-    const nextDist = THREE.MathUtils.clamp(
-      zoomIn ? currentDist * 0.72 : currentDist / 0.72,
-      ctrl.minDistance,
-      ctrl.maxDistance
-    );
-    const endCam = ctrl.target.clone().add(viewDir.normalize().multiplyScalar(nextDist));
-    flyAnimRef.current = {
-      startTime: performance.now(),
-      duration: 320,
-      startCam: cam.position.clone(),
-      endCam,
-      startTarget: ctrl.target.clone(),
-      endTarget: ctrl.target.clone(),
-    };
+    // Smooth, accumulative zoom (rapid clicks stack instead of restarting) toward the screen centre
+    sceneApiRef.current?.zoomBy(zoomIn ? 0.7 : 1 / 0.7);
   }, []);
 
   // Initialize Three.js scene once
@@ -901,6 +951,8 @@ export function GenealogicalTree3D({
     const width = container.clientWidth || 960;
     const height = container.clientHeight || 620;
     const aspect = width / height || 1.55;
+    const isCoarsePointer =
+      typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
 
     const scene = new THREE.Scene();
     // Subtle warm golden-hour atmospheric distance haze matching the park horizon
@@ -908,16 +960,21 @@ export function GenealogicalTree3D({
     sceneRef.current = scene;
 
     const { targetY: initialCamY, camZ: initialCamZ } = computeTreeCameraFrame(aspect);
-    const camera = new THREE.PerspectiveCamera(40, aspect, 0.1, 1000);
+    const camera = new THREE.PerspectiveCamera(CAMERA_FOV, aspect, 0.1, 1000);
     camera.position.set(0, initialCamY, initialCamZ);
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    // Phones/tablets: cap at 1.75x (visually identical, ~25% fewer pixels to shade); adaptive downgrade below
+    const maxPixelRatio = isCoarsePointer ? 1.75 : 2;
+    let currentPixelRatio = Math.min(window.devicePixelRatio || 1, maxPixelRatio);
+    renderer.setPixelRatio(currentPixelRatio);
     renderer.setSize(width, height);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.06;
+    renderer.domElement.style.display = 'block';
+    renderer.domElement.style.outline = 'none';
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
@@ -932,10 +989,6 @@ export function GenealogicalTree3D({
 
     // 3D Park Scenic Backdrop placed inside the WebGL scene behind the oak so zooming, panning,
     // and orbiting move the camera smoothly through the entire park & tree together with real depth parallax.
-    const BACKDROP_Z = -14;
-    const PARK_IMG_ASPECT = 1920 / 1080;
-    const BACKDROP_BLEED = 1.09;
-    const tanHalfV = Math.tan(THREE.MathUtils.degToRad(40) / 2);
     const backdropBounds = { bgW: 180, bgH: 101.25, centerY: initialCamY };
 
     const parkBackdropGeo = new THREE.PlaneGeometry(1, 1);
@@ -951,52 +1004,83 @@ export function GenealogicalTree3D({
     parkBackdropMesh.renderOrder = -10;
     scene.add(parkBackdropMesh);
 
-    const updateParkBackdrop = (viewAspect: number) => {
+    /**
+     * Sizes & places the painted park so that, seen from the home camera:
+     *  1. the oak's root flare (y = TREE_BASE_Y) lands exactly on the sunlit central meadow of the painting
+     *     (MEADOW_ANCHOR_V from the bottom) on EVERY aspect ratio — desktop, ultrawide, tablet or phone;
+     *  2. the plane still covers the whole frustum with a safety bleed on every side.
+     * The CSS fallback (shown while the texture streams in) is cropped identically, so the swap is seamless.
+     */
+    const updateParkBackdrop = (viewW: number, viewH: number) => {
+      const viewAspect = viewW / viewH || 1.6;
       const { targetY, camZ } = computeTreeCameraFrame(viewAspect);
       const distToBg = camZ - BACKDROP_Z;
-      const visH = 2 * distToBg * tanHalfV;
+      const visH = 2 * distToBg * TAN_HALF_FOV;
       const visW = visH * viewAspect;
-      const neededH = visH * BACKDROP_BLEED;
-      const neededW = visW * BACKDROP_BLEED;
-      let bgW: number;
-      let bgH: number;
-      if (neededW / neededH > PARK_IMG_ASPECT) {
-        bgW = neededW;
-        bgH = bgW / PARK_IMG_ASPECT;
-      } else {
-        bgH = neededH;
-        bgW = bgH * PARK_IMG_ASPECT;
-      }
-      const centerY = targetY - bgH * 0.015;
+      const bleedH = visH * (BACKDROP_BLEED - 1) * 0.5;
+      const visBottom = targetY - visH / 2 - bleedH;
+      const visTop = targetY + visH / 2 + bleedH;
+      // Where the root flare projects onto the backdrop plane, along the home camera's line of sight
+      const anchorY = targetY + (TREE_BASE_Y - targetY) * (distToBg / camZ);
+      const bgH = Math.max(
+        (anchorY - visBottom) / MEADOW_ANCHOR_V,
+        (visTop - anchorY) / (1 - MEADOW_ANCHOR_V),
+        (visW * BACKDROP_BLEED) / PARK_IMG_ASPECT
+      );
+      const bgW = bgH * PARK_IMG_ASPECT;
+      const centerY = anchorY + bgH * (0.5 - MEADOW_ANCHOR_V);
       parkBackdropMesh.scale.set(bgW, bgH, 1);
       parkBackdropMesh.position.set(0, centerY, BACKDROP_Z);
       backdropBounds.bgW = bgW;
       backdropBounds.bgH = bgH;
       backdropBounds.centerY = centerY;
+
+      const fallbackEl = fallbackBgRef.current;
+      if (fallbackEl) {
+        const sizeW = (bgW / visW) * viewW;
+        const sizeH = (bgH / visH) * viewH;
+        const offsetX = ((visW - bgW) / 2 / visW) * viewW;
+        const offsetY = ((targetY + visH / 2 - (centerY + bgH / 2)) / visH) * viewH;
+        fallbackEl.style.backgroundSize = `${sizeW.toFixed(1)}px ${sizeH.toFixed(1)}px`;
+        fallbackEl.style.backgroundPosition = `${offsetX.toFixed(1)}px ${offsetY.toFixed(1)}px`;
+      }
       return { targetY, camZ };
     };
-    updateParkBackdrop(aspect);
+    updateParkBackdrop(width, height);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
-    controls.dampingFactor = 0.06;
+    controls.dampingFactor = 0.075;
     controls.maxDistance = initialCamZ;
-    controls.minDistance = 4.2;
+    controls.minDistance = CAMERA_MIN_DISTANCE;
     controls.minAzimuthAngle = -0.14;
     controls.maxAzimuthAngle = 0.14;
     controls.minPolarAngle = Math.PI / 2 - 0.09;
     controls.maxPolarAngle = Math.PI / 2 + 0.09;
     controls.target.set(0, initialCamY, 0);
     controls.autoRotate = false;
+    controls.autoRotateSpeed = AUTO_ROTATE_SPEED;
     controls.enablePan = true;
     controls.screenSpacePanning = true;
     controls.enableZoom = true;
+    // Pinch zoom (touch) is handled by OrbitControls toward the fingers; mouse wheel / trackpad
+    // are intercepted below for a smooth, eased zoom-to-cursor.
     controls.zoomToCursor = true;
-    controls.zoomSpeed = 1.05;
+    controls.zoomSpeed = 1.0;
+    controls.rotateSpeed = 0.55;
+    // Map-style exploration: drag = move around the tree (the orbit is only a gentle ±8° parallax,
+    // so it lives on right-drag / shift+drag where it doesn't hijack the primary gesture)
+    controls.mouseButtons = { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.ROTATE };
+    controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_PAN };
     controlsRef.current = controls;
+
+    // Eased wheel / button zoom state (pivot under the cursor)
+    const zoomState = { goalDist: null as number | null, ndc: new THREE.Vector2(), until: 0 };
 
     const onControlStart = () => {
       flyAnimRef.current = null;
+      zoomState.goalDist = null;
+      setShowGestureHint(false);
     };
     controls.addEventListener('start', onControlStart);
 
@@ -1365,18 +1449,19 @@ export function GenealogicalTree3D({
     if (sprigMesh.instanceColor) sprigMesh.instanceColor.needsUpdate = true;
     canopyGroup.add(sprigMesh);
 
-    // Golden acorns
+    // Golden acorns (one shared geometry pair for all of them)
     const acornCoords = [
       [-7.5, 9.8], [7.5, 9.8], [-13.5, 10.2], [13.5, 10.2], [-9.5, 12.2], [9.5, 12.2],
       [-15.5, 13.8], [15.5, 13.8], [-6.5, 15.8], [6.5, 15.8], [-11.5, 18.5], [11.5, 18.5],
       [-8.0, 22.0], [8.0, 22.0], [-7.0, 31.5], [7.0, 31.5], [-3.5, 36.8], [3.5, 36.8], [0, 39.8],
     ];
+    const acornBodyGeo = new THREE.SphereGeometry(0.24, 12, 10);
+    acornBodyGeo.scale(1.0, 1.4, 1.0);
+    const acornCapGeo = new THREE.CylinderGeometry(0.27, 0.16, 0.15, 12);
     acornCoords.forEach(([ax, ay]) => {
       const g = new THREE.Group();
-      const bodyGeo = new THREE.SphereGeometry(0.24, 12, 10);
-      bodyGeo.scale(1.0, 1.4, 1.0);
-      g.add(new THREE.Mesh(bodyGeo, goldenAcornMat));
-      const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.27, 0.16, 0.15, 12), acornCapMat);
+      g.add(new THREE.Mesh(acornBodyGeo, goldenAcornMat));
+      const cap = new THREE.Mesh(acornCapGeo, acornCapMat);
       cap.position.y = 0.22;
       g.add(cap);
       g.position.set(ax, ay, -0.32);
@@ -1386,17 +1471,23 @@ export function GenealogicalTree3D({
     livingTreeGroup.add(canopyGroup);
     scene.add(treeGroup);
 
-    // Warm Golden-Hour Sunlight Pollen Motes floating gently over the sunlit meadow
+    // Warm Golden-Hour Sunlight Pollen Motes floating gently up through the crown.
+    // They live in a slab BEHIND the portrait plane (z ≤ SPARK_Z_MAX) so they never cover a card
+    // nor pass in front of the lens as huge blurry blobs when the camera is zoomed in.
     const sparkCount = 260;
     const sparkGeo = new THREE.BufferGeometry();
     const sparkPos = new Float32Array(sparkCount * 3);
     const sparkCol = new Float32Array(sparkCount * 3);
+    const sparkSpeed = new Float32Array(sparkCount);
+    const sparkPhase = new Float32Array(sparkCount);
     for (let i = 0; i < sparkCount; i++) {
       const r = 3 + Math.random() * 24;
-      const theta = Math.random() * Math.PI * 2;
-      sparkPos[i * 3] = Math.cos(theta) * r;
-      sparkPos[i * 3 + 1] = 1 + Math.random() * 44;
-      sparkPos[i * 3 + 2] = Math.sin(theta) * (r * 0.45);
+      const side = Math.random() < 0.5 ? -1 : 1;
+      sparkPos[i * 3] = side * r;
+      sparkPos[i * 3 + 1] = 0.6 + Math.random() * 45;
+      sparkPos[i * 3 + 2] = SPARK_Z_MIN + Math.random() * (SPARK_Z_MAX - SPARK_Z_MIN);
+      sparkSpeed[i] = 0.35 + Math.random() * 0.7;
+      sparkPhase[i] = Math.random() * Math.PI * 2;
       if (i % 3 === 0) {
         sparkCol[i * 3] = 1.0; sparkCol[i * 3 + 1] = 0.91; sparkCol[i * 3 + 2] = 0.62;
       } else if (i % 3 === 1) {
@@ -1405,20 +1496,23 @@ export function GenealogicalTree3D({
         sparkCol[i * 3] = 0.95; sparkCol[i * 3 + 1] = 0.96; sparkCol[i * 3 + 2] = 0.78;
       }
     }
-    sparkGeo.setAttribute('position', new THREE.BufferAttribute(sparkPos, 3));
+    const sparkPosAttr = new THREE.BufferAttribute(sparkPos, 3);
+    sparkPosAttr.setUsage(THREE.DynamicDrawUsage);
+    sparkGeo.setAttribute('position', sparkPosAttr);
     sparkGeo.setAttribute('color', new THREE.BufferAttribute(sparkCol, 3));
     const sparksSystem = new THREE.Points(
       sparkGeo,
       new THREE.PointsMaterial({
-        size: 0.34,
+        size: 0.48,
         map: pbr.bokehTex,
         vertexColors: true,
         transparent: true,
-        opacity: 0.62,
+        opacity: 0.6,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
       })
     );
+    sparksSystem.frustumCulled = false;
     scene.add(sparksSystem);
 
     // Soul network group (holds cards + filaments)
@@ -1426,15 +1520,156 @@ export function GenealogicalTree3D({
     canopyGroup.add(soulNetworkGroup);
     soulNetworkGroupRef.current = soulNetworkGroup;
 
-    // Raycasting
+    // ---------------------------------------------------------------------------------------------
+    // Camera rig constraints — single source of truth used by drag/pinch, wheel zoom, fly-to,
+    // reset and resize, so every path respects exactly the same limits (no end-of-flight snaps,
+    // no jitter fighting between controls and clamps).
+    // ---------------------------------------------------------------------------------------------
+    let homeTargetY = initialCamY;
+
+    const constrainView = (cam: THREE.Vector3, target: THREE.Vector3): boolean => {
+      let changed = false;
+
+      // 1. Orbit pivot depth stays inside the tree volume
+      const clampedTargetZ = THREE.MathUtils.clamp(target.z, TARGET_Z_MIN, TARGET_Z_MAX);
+      if (clampedTargetZ !== target.z) {
+        const dz = clampedTargetZ - target.z;
+        target.z += dz;
+        cam.z += dz;
+        changed = true;
+      }
+
+      // 2. Camera never passes through the portrait cards, nor retreats past full backdrop coverage
+      const maxCamZ =
+        BACKDROP_Z +
+        Math.min(
+          backdropBounds.bgH / (2 * TAN_HALF_FOV),
+          backdropBounds.bgW / (2 * TAN_HALF_FOV * Math.max(camera.aspect, 0.4))
+        ) -
+        0.25;
+      const clampedCamZ = THREE.MathUtils.clamp(cam.z, CAMERA_Z_MIN, Math.max(CAMERA_Z_MIN, maxCamZ));
+      if (clampedCamZ !== cam.z) {
+        cam.z = clampedCamZ;
+        changed = true;
+      }
+
+      // 3. "Home magnet": the further you zoom out, the tighter the pivot is held on the tree centre,
+      //    so zooming all the way out always lands on the perfectly framed full oak (never off to a side).
+      const dist = cam.distanceTo(target);
+      const zoomOutFrac = dist / Math.max(controls.maxDistance, 1e-3);
+      const magnet = THREE.MathUtils.smoothstep(zoomOutFrac, 0.58, 1.0);
+      const xBound = TREE_PAN_HALF_X * (1 - magnet);
+      const yLo = THREE.MathUtils.lerp(TREE_PAN_MIN_Y, homeTargetY, magnet);
+      const yHi = THREE.MathUtils.lerp(TREE_PAN_MAX_Y, homeTargetY, magnet);
+      const corrX = THREE.MathUtils.clamp(target.x, -xBound, xBound) - target.x;
+      const corrY = THREE.MathUtils.clamp(target.y, yLo, yHi) - target.y;
+      if (corrX !== 0 || corrY !== 0) {
+        target.x += corrX;
+        cam.x += corrX;
+        target.y += corrY;
+        cam.y += corrY;
+        changed = true;
+      }
+
+      // 4. The frustum never reveals the edges of the painted park backdrop
+      const viewDz = cam.z - target.z;
+      if (viewDz > 0.5) {
+        const distBg = Math.max(1, cam.z - BACKDROP_Z);
+        const halfVisH = distBg * TAN_HALF_FOV;
+        const halfVisW = halfVisH * camera.aspect;
+        const tBg = distBg / viewDz;
+        const hitX = cam.x + (target.x - cam.x) * tBg;
+        const hitY = cam.y + (target.y - cam.y) * tBg;
+        const maxHitX = Math.max(0, backdropBounds.bgW * 0.5 - halfVisW);
+        const maxHitY = Math.max(0, backdropBounds.bgH * 0.5 - halfVisH);
+        const bgCorrX = THREE.MathUtils.clamp(hitX, -maxHitX, maxHitX) - hitX;
+        const bgCorrY =
+          THREE.MathUtils.clamp(hitY, backdropBounds.centerY - maxHitY, backdropBounds.centerY + maxHitY) - hitY;
+        if (Math.abs(bgCorrX) > 1e-5 || Math.abs(bgCorrY) > 1e-5) {
+          cam.x += bgCorrX;
+          target.x += bgCorrX;
+          cam.y += bgCorrY;
+          target.y += bgCorrY;
+          changed = true;
+        }
+      }
+      return changed;
+    };
+
+    const getHomeView = (): CameraView => {
+      const target = new THREE.Vector3(0, homeTargetY, 0);
+      const cam = new THREE.Vector3(0, homeTargetY, controls.maxDistance);
+      constrainView(cam, target);
+      return { cam, target };
+    };
+
+    /**
+     * Frames a portrait so it is fully readable on any screen (fits height AND width), lifted above the
+     * bottom inspector panel and — on wide screens — nudged right so the bottom-left inspector never covers it.
+     */
+    const getFruitView = (fruitIndex: number): CameraView | null => {
+      const fruit = fruitsRef.current[fruitIndex];
+      if (!fruit || !fruit.mesh.parent) return null;
+      fruit.mesh.parent.updateWorldMatrix(true, false);
+      const cardWorld = fruit.mesh.parent.localToWorld(new THREE.Vector3(fruit.baseX, fruit.baseY, fruit.baseZ));
+      const viewAspect = camera.aspect || 1.6;
+      const fitH = (CARD_H * 1.7) / (2 * TAN_HALF_FOV);
+      const fitW = (CARD_W * 1.22) / (2 * TAN_HALF_FOV * viewAspect);
+      const dist = THREE.MathUtils.clamp(
+        Math.max(fitH, fitW),
+        controls.minDistance + 0.4,
+        Math.max(controls.minDistance + 0.4, controls.maxDistance)
+      );
+      const visH = 2 * dist * TAN_HALF_FOV;
+      const visW = visH * viewAspect;
+      const viewW = container.clientWidth || 1000;
+      const isNarrow = viewW < 640;
+      const liftFrac = isNarrow ? 0.15 : 0.06;
+      let shiftX = 0;
+      if (!isNarrow) {
+        const cardPx = (CARD_W / visW) * viewW;
+        const inspectorRight = 24 + Math.min(384, viewW - 48);
+        const desiredCenter = Math.max(viewW / 2, inspectorRight + 16 + cardPx / 2);
+        const maxCenter = Math.max(viewW / 2, viewW - 72 - cardPx / 2);
+        const centerPx = Math.min(desiredCenter, maxCenter);
+        shiftX = ((centerPx - viewW / 2) / viewW) * visW;
+      }
+      const target = new THREE.Vector3(cardWorld.x - shiftX, cardWorld.y - visH * liftFrac, cardWorld.z);
+      const cam = new THREE.Vector3(target.x, target.y, target.z + dist);
+      constrainView(cam, target);
+      return { cam, target };
+    };
+
+    const zoomBy = (factor: number) => {
+      flyAnimRef.current = null;
+      const dist = camera.position.distanceTo(controls.target);
+      const base = zoomState.goalDist ?? dist;
+      zoomState.goalDist = THREE.MathUtils.clamp(base * factor, controls.minDistance, controls.maxDistance);
+      zoomState.ndc.set(0, 0);
+      zoomState.until = performance.now() + 1400;
+      setShowGestureHint(false);
+    };
+
+    sceneApiRef.current = { getHomeView, getFruitView, zoomBy };
+
+    // ---------------------------------------------------------------------------------------------
+    // Pointer interaction
+    // ---------------------------------------------------------------------------------------------
     const raycaster = new THREE.Raycaster();
     const mouse = new THREE.Vector2();
     let hoveredFruit: FruitEntry | null = null;
+    const pressInfo = { x: 0, y: 0, time: 0, pointerId: -1, active: false };
 
-    const getHitFruit = (ev: PointerEvent): FruitEntry | null => {
+    const setNdcFromClient = (target: THREE.Vector2, clientX: number, clientY: number) => {
       const rect = container.getBoundingClientRect();
-      mouse.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
-      mouse.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+      target.x = ((clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1;
+      target.y = -((clientY - rect.top) / Math.max(rect.height, 1)) * 2 + 1;
+    };
+
+    const getHitFruit = (clientX: number, clientY: number): FruitEntry | null => {
+      if (fruitsRef.current.length === 0) return null;
+      setNdcFromClient(mouse, clientX, clientY);
+      camera.updateMatrixWorld();
       raycaster.setFromCamera(mouse, camera);
       const meshes = fruitsRef.current.map((f) => f.mesh);
       const hits = raycaster.intersectObjects(meshes, false);
@@ -1445,116 +1680,212 @@ export function GenealogicalTree3D({
       return null;
     };
 
+    const setHovered = (next: FruitEntry | null) => {
+      if (next === hoveredFruit) return;
+      if (hoveredFruit) hoveredFruit.isHovered = false;
+      hoveredFruit = next;
+      if (hoveredFruit) hoveredFruit.isHovered = true;
+    };
+
     const onPointerMove = (ev: PointerEvent) => {
-      const hit = getHitFruit(ev);
-      container.style.cursor = hit ? 'pointer' : 'grab';
-      if (hit !== hoveredFruit) {
-        if (hoveredFruit) {
-          hoveredFruit.isHovered = false;
-          hoveredFruit.mesh.position.z = hoveredFruit.baseZ;
-          hoveredFruit.mesh.scale.set(1, 1, 1);
-        }
-        hoveredFruit = hit;
-        if (hoveredFruit) {
-          hoveredFruit.isHovered = true;
-          hoveredFruit.mesh.position.z = hoveredFruit.baseZ + 0.35;
-          hoveredFruit.mesh.scale.set(1.09, 1.09, 1.09);
-        }
+      if (ev.pointerType === 'touch') return;
+      if (ev.buttons !== 0) {
+        // Dragging: no raycasts (cheaper) and the proper "grabbing" cursor
+        container.style.cursor = 'grabbing';
+        return;
       }
+      const hit = getHitFruit(ev.clientX, ev.clientY);
+      container.style.cursor = hit ? 'pointer' : 'grab';
+      setHovered(hit);
     };
 
     const onPointerDown = (ev: PointerEvent) => {
-      const hit = getHitFruit(ev);
-      if (hit) {
-        flyToFruit(hit.fruitIndex);
+      pressInfo.x = ev.clientX;
+      pressInfo.y = ev.clientY;
+      pressInfo.time = performance.now();
+      pressInfo.pointerId = ev.pointerId;
+      pressInfo.active = ev.isPrimary && (ev.pointerType !== 'mouse' || ev.button === 0);
+      setShowGestureHint(false);
+    };
+
+    // A portrait opens only on a real tap/click — dragging across a card to explore no longer
+    // hijacks the gesture into an unwanted fly-to.
+    const onPointerUp = (ev: PointerEvent) => {
+      if (ev.pointerType !== 'touch') {
+        container.style.cursor = hoveredFruit ? 'pointer' : 'grab';
       }
+      if (!pressInfo.active || ev.pointerId !== pressInfo.pointerId) return;
+      pressInfo.active = false;
+      const moved = Math.hypot(ev.clientX - pressInfo.x, ev.clientY - pressInfo.y);
+      const tolerance = ev.pointerType === 'touch' ? 10 : 6;
+      if (moved > tolerance || performance.now() - pressInfo.time > 650) return;
+      const hit = getHitFruit(ev.clientX, ev.clientY);
+      if (hit) flyToFruit(hit.fruitIndex);
+    };
+
+    const onPointerCancel = () => {
+      pressInfo.active = false;
+    };
+
+    const onPointerLeave = () => {
+      setHovered(null);
+    };
+
+    // Smooth, eased wheel / trackpad zoom toward the cursor (replaces OrbitControls' stepped wheel zoom).
+    // Registered in the capture phase on the container so it runs before OrbitControls' own canvas listener.
+    const onWheel = (ev: WheelEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      flyAnimRef.current = null;
+      let dy = ev.deltaY;
+      if (ev.deltaMode === 1) dy *= 16;
+      else if (ev.deltaMode === 2) dy *= container.clientHeight || 600;
+      dy = THREE.MathUtils.clamp(dy, -240, 240);
+      // Trackpad pinch arrives as ctrl+wheel with small deltas
+      const sensitivity = ev.ctrlKey ? 0.01 : 0.0018;
+      const dist = camera.position.distanceTo(controls.target);
+      const base = zoomState.goalDist ?? dist;
+      zoomState.goalDist = THREE.MathUtils.clamp(
+        base * Math.exp(dy * sensitivity),
+        controls.minDistance,
+        controls.maxDistance
+      );
+      setNdcFromClient(zoomState.ndc, ev.clientX, ev.clientY);
+      zoomState.until = performance.now() + 1400;
+      setShowGestureHint(false);
     };
 
     container.addEventListener('pointermove', onPointerMove);
     container.addEventListener('pointerdown', onPointerDown);
+    container.addEventListener('pointerup', onPointerUp);
+    container.addEventListener('pointercancel', onPointerCancel);
+    container.addEventListener('pointerleave', onPointerLeave);
+    container.addEventListener('wheel', onWheel, { passive: false, capture: true });
 
+    // ---------------------------------------------------------------------------------------------
+    // Resize: keep the user's view (zoomed / focused) instead of snapping back home
+    // ---------------------------------------------------------------------------------------------
+    let lastW = width;
+    let lastH = height;
     const onResize = () => {
-      if (!container.clientWidth || !container.clientHeight) return;
       const w = container.clientWidth;
       const h = container.clientHeight;
+      if (!w || !h || (w === lastW && h === lastH)) return;
+      lastW = w;
+      lastH = h;
+
+      const prevMaxDistance = controls.maxDistance;
+      const wasAtHome =
+        activeFruitIndexRef.current === null &&
+        !flyAnimRef.current &&
+        zoomState.goalDist === null &&
+        camera.position.distanceTo(controls.target) >= prevMaxDistance * 0.97;
+
       renderer.setSize(w, h);
-      const nextAspect = w / h;
-      camera.aspect = nextAspect;
+      camera.aspect = w / h;
       camera.updateProjectionMatrix();
-      const { targetY, camZ } = updateParkBackdrop(nextAspect);
+      const { targetY, camZ } = updateParkBackdrop(w, h);
+      homeTargetY = targetY;
       controls.maxDistance = camZ;
-      if (activeFruitIndexRef.current === null && !flyAnimRef.current) {
+
+      if (wasAtHome) {
         camera.position.set(0, targetY, camZ);
         controls.target.set(0, targetY, 0);
-        controls.update();
+      } else if (activeFruitIndexRef.current !== null) {
+        const view = getFruitView(activeFruitIndexRef.current);
+        if (view) {
+          flyAnimRef.current = createFlyAnim(camera.position, controls.target, view.cam, view.target, 320, 'out');
+        }
       }
+      constrainView(camera.position, controls.target);
+      camera.lookAt(controls.target);
     };
-    window.addEventListener('resize', onResize);
     const resizeObserver =
       typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => onResize()) : null;
-    resizeObserver?.observe(container);
+    if (resizeObserver) resizeObserver.observe(container);
+    else window.addEventListener('resize', onResize);
 
+    // Pause all work while the tree is scrolled out of view (e.g. reading O Fio da Vida) or the tab is hidden
+    let isInView = true;
+    const intersectionObserver =
+      typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver(
+            (entries) => {
+              const entry = entries[entries.length - 1];
+              if (entry) isInView = entry.isIntersecting;
+            },
+            { threshold: 0.01 }
+          )
+        : null;
+    intersectionObserver?.observe(container);
+
+    // ---------------------------------------------------------------------------------------------
     // Animation loop
+    // ---------------------------------------------------------------------------------------------
+    const flyDir = new THREE.Vector3();
+    const zoomPlane = new THREE.Plane();
+    const zoomPivot = new THREE.Vector3();
+    const camForward = new THREE.Vector3();
     let animId = 0;
+    let lastFrameTime = performance.now();
+    let elapsed = 0;
+    let perfAccum = 0;
+    let perfFrames = 0;
+
     const animate = () => {
       animId = requestAnimationFrame(animate);
+      const now = performance.now();
+      const rawDt = (now - lastFrameTime) / 1000;
+      lastFrameTime = now;
+      if (!isInView || document.hidden) return;
+      const dt = Math.min(rawDt, 0.05);
+      elapsed += dt;
 
       if (flyAnimRef.current) {
         const fa = flyAnimRef.current;
-        const t = Math.min(1, (performance.now() - fa.startTime) / fa.duration);
-        const ease = 1 - Math.pow(1 - t, 3);
-        camera.position.lerpVectors(fa.startCam, fa.endCam, ease);
-        controls.target.lerpVectors(fa.startTarget, fa.endTarget, ease);
+        const t = THREE.MathUtils.clamp((now - fa.startTime) / fa.duration, 0, 1);
+        const e =
+          fa.ease === 'out'
+            ? 1 - Math.pow(1 - t, 3)
+            : t < 0.5
+              ? 4 * t * t * t
+              : 1 - Math.pow(-2 * t + 2, 3) / 2;
+        controls.target.lerpVectors(fa.startTarget, fa.endTarget, e);
+        const d = fa.startDist * Math.pow(fa.endDist / fa.startDist, e);
+        flyDir.lerpVectors(fa.startDir, fa.endDir, e).normalize();
+        camera.position.copy(controls.target).addScaledVector(flyDir, d);
         if (t >= 1) flyAnimRef.current = null;
+      } else if (zoomState.goalDist !== null) {
+        // Eased dolly about the point under the cursor (homothety keeps that point fixed on screen)
+        const dist = camera.position.distanceTo(controls.target);
+        const goal = zoomState.goalDist;
+        let nextDist = dist + (goal - dist) * (1 - Math.exp(-dt * ZOOM_SMOOTHING));
+        const reached = Math.abs(goal - nextDist) <= goal * 0.0025;
+        if (reached) nextDist = goal;
+        camera.updateMatrixWorld();
+        camera.getWorldDirection(camForward);
+        zoomPlane.setFromNormalAndCoplanarPoint(camForward, controls.target);
+        raycaster.setFromCamera(zoomState.ndc, camera);
+        if (!raycaster.ray.intersectPlane(zoomPlane, zoomPivot)) zoomPivot.copy(controls.target);
+        const s = nextDist / Math.max(dist, 1e-4);
+        camera.position.sub(zoomPivot).multiplyScalar(s).add(zoomPivot);
+        controls.target.sub(zoomPivot).multiplyScalar(s).add(zoomPivot);
+        if (reached || now > zoomState.until) zoomState.goalDist = null;
       }
 
-      controls.update();
-
-      // Keep camera target & frustum smoothly inside the 3D park backdrop at every zoom/pan/orbit level
-      if (controls.target.z < -2.5 || controls.target.z > 2.5) {
-        const clampedTargetZ = THREE.MathUtils.clamp(controls.target.z, -2.5, 2.5);
-        const corrZ = clampedTargetZ - controls.target.z;
-        controls.target.z = clampedTargetZ;
-        camera.position.z += corrZ;
-      }
-      const maxCamZForBackdrop =
-        BACKDROP_Z +
-        Math.min(
-          backdropBounds.bgH / (2 * tanHalfV),
-          backdropBounds.bgW / (2 * tanHalfV * Math.max(camera.aspect, 0.4))
-        ) -
-        0.15;
-      if (camera.position.z > maxCamZForBackdrop) {
-        camera.position.z = maxCamZForBackdrop;
-      }
-      const dz = camera.position.z - controls.target.z;
-      if (dz > 0.5) {
-        const distBg = Math.max(1, camera.position.z - BACKDROP_Z);
-        const halfVisH = distBg * tanHalfV;
-        const halfVisW = halfVisH * camera.aspect;
-        const tBg = (camera.position.z - BACKDROP_Z) / dz;
-        const hitX = camera.position.x + (controls.target.x - camera.position.x) * tBg;
-        const hitY = camera.position.y + (controls.target.y - camera.position.y) * tBg;
-        const maxHitX = Math.max(0, backdropBounds.bgW * 0.5 - halfVisW);
-        const maxHitY = Math.max(0, backdropBounds.bgH * 0.5 - halfVisH);
-        const clampedHitX = THREE.MathUtils.clamp(hitX, -maxHitX, maxHitX);
-        const clampedHitY = THREE.MathUtils.clamp(
-          hitY,
-          backdropBounds.centerY - maxHitY,
-          backdropBounds.centerY + maxHitY
-        );
-        const corrX = clampedHitX - hitX;
-        const corrY = clampedHitY - hitY;
-        if (Math.abs(corrX) > 1e-4 || Math.abs(corrY) > 1e-4) {
-          camera.position.x += corrX;
-          controls.target.x += corrX;
-          camera.position.y += corrY;
-          controls.target.y += corrY;
-          camera.lookAt(controls.target);
-        }
+      // Gentle ping-pong parallax sweep (OrbitControls' autoRotate would just stick at the ±8° limit)
+      if (controls.autoRotate) {
+        const az = controls.getAzimuthalAngle();
+        if (az <= controls.minAzimuthAngle + 0.004) controls.autoRotateSpeed = -AUTO_ROTATE_SPEED;
+        else if (az >= controls.maxAzimuthAngle - 0.004) controls.autoRotateSpeed = AUTO_ROTATE_SPEED;
       }
 
-      const time = Date.now() * 0.0014;
+      controls.update(dt);
+      if (constrainView(camera.position, controls.target)) {
+        camera.lookAt(controls.target);
+      }
+
+      const time = elapsed * 1.4;
       goldenCanopyLight.intensity = 1.85 + Math.sin(time * 1.3) * 0.22;
       heartCoreLight.intensity = 1.65 + Math.sin(time * 1.6) * 0.22;
 
@@ -1565,21 +1896,49 @@ export function GenealogicalTree3D({
       canopyGroup.rotation.z = Math.sin(time * 0.95 + 0.4) * 0.006;
       canopyGroup.position.y = Math.sin(time * 1.25) * 0.025;
 
-      sparksSystem.rotation.y = time * 0.035;
+      // Pollen drifts upward with a soft side-to-side flutter and recycles at the crown top
+      for (let i = 0; i < sparkCount; i++) {
+        const iy = i * 3 + 1;
+        sparkPos[iy] += sparkSpeed[i] * dt;
+        sparkPos[i * 3] += Math.sin(elapsed * 0.7 + sparkPhase[i]) * 0.18 * dt;
+        if (sparkPos[iy] > 47) {
+          sparkPos[iy] = 0.4;
+          sparkPos[i * 3] = (Math.random() < 0.5 ? -1 : 1) * (3 + Math.random() * 24);
+        }
+      }
+      sparkPosAttr.needsUpdate = true;
 
       if (soulWebLinesRef.current) {
         const mat = soulWebLinesRef.current.material as THREE.LineBasicMaterial;
         mat.opacity = 0.28 + Math.sin(time * 2.2) * 0.09;
       }
 
+      // Portrait cards: gentle bob + eased hover lift/scale
+      const hoverLerp = 1 - Math.exp(-dt * 14);
       fruitsRef.current.forEach((f) => {
-        if (!f.isHovered) {
-          const ph = f.baseX * 0.28 + f.baseY * 0.18;
-          f.mesh.position.y = f.baseY + Math.sin(time * 1.35 + ph) * 0.03;
-        }
+        f.hoverMix += ((f.isHovered ? 1 : 0) - f.hoverMix) * hoverLerp;
+        const ph = f.baseX * 0.28 + f.baseY * 0.18;
+        const bob = Math.sin(time * 1.35 + ph) * 0.03 * (1 - f.hoverMix);
+        f.mesh.position.set(f.baseX, f.baseY + bob, f.baseZ + 0.35 * f.hoverMix);
+        f.mesh.scale.setScalar(1 + 0.09 * f.hoverMix);
       });
 
       renderer.render(scene, camera);
+
+      // Adaptive resolution: if the device can't hold ~30 fps, step the pixel ratio down (never below 1)
+      if (elapsed > 2.5) {
+        perfAccum += Math.min(rawDt, 0.25);
+        perfFrames++;
+        if (perfFrames >= 90) {
+          const avgFrame = perfAccum / perfFrames;
+          if (avgFrame > 1 / 32 && currentPixelRatio > 1) {
+            currentPixelRatio = Math.max(1, currentPixelRatio - 0.25);
+            renderer.setPixelRatio(currentPixelRatio);
+          }
+          perfAccum = 0;
+          perfFrames = 0;
+        }
+      }
     };
     animate();
 
@@ -1588,16 +1947,56 @@ export function GenealogicalTree3D({
       cancelAnimationFrame(animId);
       container.removeEventListener('pointermove', onPointerMove);
       container.removeEventListener('pointerdown', onPointerDown);
+      container.removeEventListener('pointerup', onPointerUp);
+      container.removeEventListener('pointercancel', onPointerCancel);
+      container.removeEventListener('pointerleave', onPointerLeave);
+      container.removeEventListener('wheel', onWheel, { capture: true });
       window.removeEventListener('resize', onResize);
       resizeObserver?.disconnect();
+      intersectionObserver?.disconnect();
       controls.removeEventListener('start', onControlStart);
       controls.dispose();
-      parkBackdropGeo.dispose();
-      parkBackdropMat.dispose();
+      sceneApiRef.current = null;
+
+      // Free every GPU resource (geometries, materials, textures incl. portrait canvases) — the old
+      // cleanup only released the renderer, leaking the whole oak on every visit to the page.
+      const disposedMaterials = new Set<THREE.Material>();
+      const disposedGeometries = new Set<THREE.BufferGeometry>();
+      scene.traverse((obj) => {
+        const renderable = obj as THREE.Mesh;
+        if (renderable.geometry && !disposedGeometries.has(renderable.geometry)) {
+          disposedGeometries.add(renderable.geometry);
+          renderable.geometry.dispose();
+        }
+        const material = renderable.material as THREE.Material | THREE.Material[] | undefined;
+        if (!material) return;
+        (Array.isArray(material) ? material : [material]).forEach((m) => {
+          if (disposedMaterials.has(m)) return;
+          disposedMaterials.add(m);
+          Object.values(m).forEach((value) => {
+            if (value instanceof THREE.Texture) value.dispose();
+          });
+          m.dispose();
+        });
+      });
+      Object.values(pbr).forEach((t) => t.dispose());
       loadedExternalTextures.forEach((t) => t.dispose());
       envRT.dispose();
       pmremGenerator.dispose();
+      scene.clear();
+
+      fruitsRef.current = [];
+      soulWebLinesRef.current = null;
+      soulNetworkGroupRef.current = null;
+      canopyGroupRef.current = null;
+      sceneRef.current = null;
+      cameraRef.current = null;
+      controlsRef.current = null;
+      rendererRef.current = null;
+
       renderer.dispose();
+      renderer.forceContextLoss();
+      renderer.domElement.remove();
     };
   }, [flyToFruit, computeTreeCameraFrame]);
 
@@ -1651,6 +2050,7 @@ export function GenealogicalTree3D({
         baseY: pos.y,
         baseZ: pos.z,
         isHovered: false,
+        hoverMix: 0,
         isGuardian,
       });
 
@@ -1698,18 +2098,26 @@ export function GenealogicalTree3D({
     if (initialFocusMemberId) {
       const targetIdx = activeFamily.findIndex((m) => m.id === initialFocusMemberId);
       if (targetIdx !== -1) {
-        setTimeout(() => flyToFruit(targetIdx), 250);
+        const focusTimer = setTimeout(() => flyToFruit(targetIdx), 250);
+        return () => clearTimeout(focusTimer);
       }
     }
+    return undefined;
   }, [activeFamily, guardianKeyId, initialFocusMemberId, flyToFruit]);
 
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-      if (e.key === 'Escape') {
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === 'Escape' || e.key === '0' || e.key === 'Home') {
         resetCameraView();
+      } else if (e.key === '+' || e.key === '=') {
+        zoomCamera(true);
+      } else if (e.key === '-' || e.key === '_') {
+        zoomCamera(false);
       } else if (e.key === 'ArrowRight' && activeFruitIndexRef.current !== null) {
         e.preventDefault();
         navigateAdjacent(1);
@@ -1720,7 +2128,14 @@ export function GenealogicalTree3D({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [resetCameraView, navigateAdjacent]);
+  }, [resetCameraView, navigateAdjacent, zoomCamera]);
+
+  // Gesture hint fades out by itself after a few seconds (or on first interaction)
+  useEffect(() => {
+    if (!showGestureHint) return;
+    const t = setTimeout(() => setShowGestureHint(false), 7000);
+    return () => clearTimeout(t);
+  }, [showGestureHint]);
 
   // Auto-hide scroll hint after 5.5s
   useEffect(() => {
@@ -1752,14 +2167,11 @@ export function GenealogicalTree3D({
     <div className="space-y-6 min-w-0">
       {/* 3D CANVAS SHELL */}
       <div className="relative w-full h-[calc(100vh-118px)] min-h-[540px] max-h-[760px] rounded-3xl overflow-hidden border border-amber-200/20 shadow-2xl bg-[#1a2416]">
-        {/* Instant-load fallback while the 3D WebGL park backdrop texture loads */}
+        {/* Instant-load fallback while the 3D WebGL park backdrop texture loads (crop synced in JS with the 3D plane) */}
         <div
           ref={fallbackBgRef}
-          className="pointer-events-none absolute inset-0 z-0 bg-cover bg-center transition-opacity duration-300"
-          style={{
-            backgroundImage: "url('/img/tree-park-bg.jpg')",
-            backgroundPosition: '50% 52%',
-          }}
+          className="pointer-events-none absolute inset-0 z-0 bg-cover bg-center bg-no-repeat transition-opacity duration-500"
+          style={{ backgroundImage: "url('/img/tree-park-bg.jpg')" }}
         />
         {/* Subtle warm golden-hour sunlight cohesion glaze */}
         <div
@@ -1903,11 +2315,12 @@ export function GenealogicalTree3D({
         )}
 
         {/* Navigation Dock */}
-        <div className="absolute right-3 top-20 sm:top-1/2 sm:-translate-y-1/2 z-20 flex flex-col gap-1.5 bg-[#0d111a]/85 border border-white/15 backdrop-blur-md p-1.5 rounded-2xl shadow-xl">
+        <div className="absolute right-3 bottom-4 sm:bottom-auto sm:top-1/2 sm:-translate-y-1/2 z-20 flex flex-col gap-1.5 bg-[#0d111a]/85 border border-white/15 backdrop-blur-md p-1.5 rounded-2xl shadow-xl">
           <button
             type="button"
             onClick={() => zoomCamera(true)}
-            title="Aproximar"
+            title="Aproximar (+)"
+            aria-label="Aproximar"
             className="w-8 h-8 rounded-xl hover:bg-white/10 text-slate-300 hover:text-white flex items-center justify-center"
           >
             <ZoomIn className="w-4 h-4" />
@@ -1915,7 +2328,8 @@ export function GenealogicalTree3D({
           <button
             type="button"
             onClick={() => zoomCamera(false)}
-            title="Afastar"
+            title="Afastar (−)"
+            aria-label="Afastar"
             className="w-8 h-8 rounded-xl hover:bg-white/10 text-slate-300 hover:text-white flex items-center justify-center"
           >
             <ZoomOut className="w-4 h-4" />
@@ -1930,6 +2344,8 @@ export function GenealogicalTree3D({
               }
             }}
             title="Giro Suave"
+            aria-label="Giro suave"
+            aria-pressed={autoRotateOn}
             className={`w-8 h-8 rounded-xl hover:bg-white/10 flex items-center justify-center ${
               autoRotateOn ? 'text-emerald-400 bg-emerald-500/15' : 'text-amber-400'
             }`}
@@ -1939,7 +2355,8 @@ export function GenealogicalTree3D({
           <button
             type="button"
             onClick={resetCameraView}
-            title="Restaurar Visão"
+            title="Restaurar Visão (0)"
+            aria-label="Restaurar visão"
             className="w-8 h-8 rounded-xl hover:bg-white/10 text-amber-300 flex items-center justify-center"
           >
             <RefreshCw className="w-3.5 h-3.5" />
@@ -2057,6 +2474,20 @@ export function GenealogicalTree3D({
             </div>
           </button>
         )}
+
+        {/* First-visit gesture hint */}
+        <div
+          aria-hidden={!showGestureHint || activeFruitIndex !== null}
+          className={`pointer-events-none absolute bottom-4 left-4 sm:bottom-6 sm:left-6 z-20 flex items-center gap-2 rounded-full bg-slate-950/65 border border-white/15 backdrop-blur-md px-3.5 py-1.5 text-[11px] text-slate-100 shadow-lg whitespace-nowrap transition-all duration-700 ${
+            showGestureHint && activeFruitIndex === null && !showScrollHint
+              ? 'opacity-100 translate-y-0'
+              : 'opacity-0 translate-y-2'
+          }`}
+        >
+          <Hand className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+          <span className="hidden lg:inline">Arraste para explorar • Role para aproximar • Clique num retrato</span>
+          <span className="lg:hidden">Arraste • Pinça/roda para zoom • Toque num retrato</span>
+        </div>
 
         {/* Legend */}
         <div className="absolute bottom-6 right-6 z-20 hidden md:flex items-center gap-4 bg-[#090b12]/80 backdrop-blur-md px-4 py-2 rounded-xl border border-white/10 text-[11px] text-slate-300">
