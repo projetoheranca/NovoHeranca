@@ -3,10 +3,8 @@ import Link from 'next/link';
 import { LandingHeader } from '@/components/landing/header';
 import { LandingFooter } from '@/components/landing/footer';
 import { TrackedCta } from '@/components/landing/tracked-cta';
-import {
-  GenealogicalTreePreview,
-  HomeFaqAccordion,
-} from '@/components/landing/home-interactive-showcases';
+import { HomeFaqAccordion } from '@/components/landing/home-interactive-showcases';
+import { PublicTree3DShowcase } from '@/components/landing/public-tree-3d-showcase';
 import {
   ArrowRight,
   BookOpen,
@@ -92,44 +90,44 @@ export default function ArvoreGenealogicaPillarPage() {
 
       <main className="flex-1 pt-24 pb-20">
         {/* Hero */}
-        <section className="container mx-auto px-4 md:px-6 max-w-6xl py-10 md:py-16">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
-            <div className="lg:col-span-5 space-y-6">
-              <span className="inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-1 text-xs font-semibold text-emerald-500">
-                <TreePine className="w-3.5 h-3.5" />
-                Árvore Genealógica 3D • 6 Gerações
-              </span>
-              <h1 className="text-3xl sm:text-5xl font-black tracking-tight leading-tight">
-                Uma Árvore Genealógica 3D viva para seus filhos nunca perderem suas raízes.
-              </h1>
-              <p className="text-muted-foreground text-sm sm:text-base leading-relaxed">
-                Em média, histórias familiares desaparecem em apenas 3 gerações quando ficam só na
-                memória. Reúna fotos, áudios, cartas e Avatares Digitais de toda a sua linhagem em
-                um carvalho 3D interativo.
-              </p>
-              <div className="flex flex-wrap gap-3 pt-1">
-                <TrackedCta
-                  href="/signup?plan=mensal"
-                  eventName="tree_pillar_hero_cta"
-                  location="tree_pillar"
-                  className="rounded-xl px-6 font-semibold"
-                >
-                  Montar Minha Árvore Grátis (14 Dias)
-                  <ArrowRight className="ml-2 h-4 w-4" />
-                </TrackedCta>
-                <Link
-                  href="/avatar-digital"
-                  className="inline-flex items-center justify-center rounded-xl border border-border px-4 py-2 text-xs font-semibold hover:bg-muted transition-colors"
-                >
-                  Conhecer Avatar Digital
-                </Link>
-              </div>
-            </div>
-
-            <div className="lg:col-span-7">
-              <GenealogicalTreePreview />
+        <section className="container mx-auto px-4 md:px-6 max-w-7xl py-8 md:py-12 space-y-10">
+          <div className="max-w-3xl mx-auto text-center space-y-5">
+            <span className="inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-1 text-xs font-semibold text-emerald-500">
+              <TreePine className="w-3.5 h-3.5" />
+              Árvore Genealógica 3D • 6 Gerações
+            </span>
+            <h1 className="text-3xl sm:text-5xl font-black tracking-tight leading-tight">
+              Uma Árvore Genealógica 3D viva para seus filhos nunca perderem suas raízes.
+            </h1>
+            <p className="text-muted-foreground text-sm sm:text-base leading-relaxed max-w-2xl mx-auto">
+              Em média, histórias familiares desaparecem em apenas 3 gerações quando ficam só na
+              memória. Reúna fotos, áudios, cartas e Avatares Digitais de toda a sua linhagem em
+              um carvalho 3D interativo com o pomar nascendo diante dos seus olhos.
+            </p>
+            <div className="flex flex-wrap justify-center gap-3 pt-1">
+              <TrackedCta
+                href="/signup?plan=mensal"
+                eventName="tree_pillar_hero_cta"
+                location="tree_pillar"
+                className="rounded-xl px-6 font-semibold"
+              >
+                Montar Minha Árvore Grátis (14 Dias)
+                <ArrowRight className="ml-2 h-4 w-4" />
+              </TrackedCta>
+              <Link
+                href="/avatar-digital"
+                className="inline-flex items-center justify-center rounded-xl border border-border px-4 py-2 text-xs font-semibold hover:bg-muted transition-colors"
+              >
+                Conhecer Avatar Digital
+              </Link>
             </div>
           </div>
+
+          <PublicTree3DShowcase
+            hideLineagePanel={false}
+            lazyMount={false}
+            canvasHeightClass="h-[540px] sm:h-[620px] lg:h-[680px]"
+          />
         </section>
 
         {/* Highlights */}
