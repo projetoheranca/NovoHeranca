@@ -27,6 +27,7 @@ import {
   ArrowDown,
   Scan,
   Hand,
+  Wand2,
 } from 'lucide-react';
 import {
   SIMULATION_GENEALOGICAL_FAMILY,
@@ -36,7 +37,30 @@ import {
   type CardPosition3D,
   type GenerationTierInfo,
 } from '@/lib/legacy/genealogy-utils';
+import {
+  buildFruitBirthSystem,
+  buildOrchardGenesisSystem,
+  easeOutBack,
+  type FruitBirthFX,
+  type GenesisFruitTarget,
+  type OrchardGenesisFX,
+} from '@/lib/legacy/tree-genesis-fx';
 import type { UnifiedTreeMember } from '@/lib/types';
+
+export interface TreeShowcaseLabels {
+  brandBadge?: string;
+  title?: string;
+  subtitle?: string;
+  simulateBtn?: string;
+  myFamilyBtn?: string;
+  addBtn?: string;
+  replayGenesis?: string;
+  timelineBtn?: string;
+  chatBtn?: string;
+  gestureDesktop?: string;
+  gestureMobile?: string;
+  demoModeHint?: string;
+}
 
 interface GenealogicalTree3DProps {
   members: UnifiedTreeMember[];
@@ -45,6 +69,16 @@ interface GenealogicalTree3DProps {
   onAddMember: () => void;
   onOpenTimeline: (member: UnifiedTreeMember) => void;
   onOpenChat: (member: UnifiedTreeMember) => void;
+  /** Enables public landing/showcase mode (compact chrome, demo copy, safe CTAs). */
+  showcaseMode?: boolean;
+  /** Hides the O Fio da Vida panel underneath (used on the home page to keep section vertical rhythm clean). */
+  hideLineagePanel?: boolean;
+  /** Optional custom height Tailwind classes for the 3D WebGL shell. */
+  canvasHeightClass?: string;
+  /** Optional localized UI strings (used by the IP-aware home page). */
+  labels?: TreeShowcaseLabels;
+  /** Wait until the canvas is visible in viewport before starting the orchard genesis intro. */
+  deferGenesisUntilVisible?: boolean;
 }
 
 type FruitEntry = {
@@ -54,6 +88,10 @@ type FruitEntry = {
   baseX: number;
   baseY: number;
   baseZ: number;
+  originX: number;
+  originY: number;
+  originZ: number;
+  tier: number;
   isHovered: boolean;
   /** 0..1 eased hover amount (animated every frame so hover lift/scale never "pops") */
   hoverMix: number;
@@ -92,6 +130,8 @@ type TreeSceneApi = {
   getHomeView: () => CameraView;
   getFruitView: (fruitIndex: number) => CameraView | null;
   zoomBy: (factor: number) => void;
+  replayGenesis: () => void;
+  triggerFruitBirth: (targets?: GenesisFruitTarget[]) => void;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -807,6 +847,11 @@ export function GenealogicalTree3D({
   onAddMember,
   onOpenTimeline,
   onOpenChat,
+  showcaseMode = false,
+  hideLineagePanel = false,
+  canvasHeightClass,
+  labels,
+  deferGenesisUntilVisible = false,
 }: GenealogicalTree3DProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const fallbackBgRef = useRef<HTMLDivElement>(null);
@@ -822,6 +867,7 @@ export function GenealogicalTree3D({
   const [fioSurgeKey, setFioSurgeKey] = useState(0);
   const [autoRotateOn, setAutoRotateOn] = useState(false);
   const [showGestureHint, setShowGestureHint] = useState(true);
+  const [webglUnavailable, setWebglUnavailable] = useState(false);
 
   // Refs for Three.js scene objects
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -835,6 +881,9 @@ export function GenealogicalTree3D({
   const flyAnimRef = useRef<FlyAnim | null>(null);
   const activeFruitIndexRef = useRef<number | null>(null);
   const sceneApiRef = useRef<TreeSceneApi | null>(null);
+  const hasPlayedInitialBirthRef = useRef(false);
+  const deferGenesisRef = useRef(deferGenesisUntilVisible);
+  deferGenesisRef.current = deferGenesisUntilVisible;
 
   const activeFamily = useMemo(() => {
     if (simMode) return SIMULATION_GENEALOGICAL_FAMILY;
@@ -943,6 +992,21 @@ export function GenealogicalTree3D({
     sceneApiRef.current?.zoomBy(zoomIn ? 0.7 : 1 / 0.7);
   }, []);
 
+  const replayGenesis = useCallback(() => {
+    setActiveFruitIndex(null);
+    activeFruitIndexRef.current = null;
+    setShowScrollHint(false);
+    const api = sceneApiRef.current;
+    const cam = cameraRef.current;
+    const ctrl = controlsRef.current;
+    if (!api) return;
+    if (cam && ctrl) {
+      const home = api.getHomeView();
+      flyAnimRef.current = createFlyAnim(cam.position, ctrl.target, home.cam, home.target, 700, 'out');
+    }
+    api.replayGenesis();
+  }, []);
+
   // Initialize Three.js scene once
   useEffect(() => {
     const container = containerRef.current;
@@ -953,6 +1017,17 @@ export function GenealogicalTree3D({
     const aspect = width / height || 1.55;
     const isCoarsePointer =
       typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+    const reducedMotion =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+    } catch {
+      setWebglUnavailable(true);
+      return;
+    }
 
     const scene = new THREE.Scene();
     // Subtle warm golden-hour atmospheric distance haze matching the park horizon
@@ -964,7 +1039,6 @@ export function GenealogicalTree3D({
     camera.position.set(0, initialCamY, initialCamZ);
     cameraRef.current = camera;
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
     // Phones/tablets: cap at 1.75x (visually identical, ~25% fewer pixels to shade); adaptive downgrade below
     const maxPixelRatio = isCoarsePointer ? 1.75 : 2;
     let currentPixelRatio = Math.min(window.devicePixelRatio || 1, maxPixelRatio);
@@ -1281,6 +1355,8 @@ export function GenealogicalTree3D({
     treeGroup.add(coreShadowMesh);
 
     // Roots flaring smoothly into the sunlit meadow grass
+    const genesisBranches: Array<{ curve: THREE.CatmullRomCurve3; r0: number; r1: number; isRoot?: boolean }> = [];
+    const rootMeshes: THREE.Mesh[] = [];
     const rootPoints: number[][][] = [
       [[-0.4, 2.2, -0.2], [-2.2, 0.9, 0.3], [-5.0, 0.15, 0.7], [-8.0, -0.35, 1.0]],
       [[-0.6, 1.8, 0.3], [-2.0, 0.7, 1.4], [-4.2, 0.08, 2.2], [-6.2, -0.32, 2.6]],
@@ -1293,7 +1369,10 @@ export function GenealogicalTree3D({
     ];
     rootPoints.forEach((pts) => {
       const curve = new THREE.CatmullRomCurve3(pts.map((p) => new THREE.Vector3(p[0], p[1], p[2])));
-      treeGroup.add(new THREE.Mesh(buildSculptedBranchGeometry(curve, 0.58, 0.07, 20, 12, 0.08), barkMat));
+      genesisBranches.push({ curve, r0: 0.58, r1: 0.07, isRoot: true });
+      const rm = new THREE.Mesh(buildSculptedBranchGeometry(curve, 0.58, 0.07, 20, 12, 0.08), barkMat);
+      rootMeshes.push(rm);
+      treeGroup.add(rm);
     });
 
     const livingTreeGroup = new THREE.Group();
@@ -1313,6 +1392,7 @@ export function GenealogicalTree3D({
     const trunkMesh = new THREE.Mesh(buildSculptedBranchGeometry(trunkCurve, 1.8, 0.28, 40, 18, 0.08), barkMat);
     livingTreeGroup.add(trunkMesh);
 
+    const boughMeshes: Array<{ mesh: THREE.Mesh; delay: number }> = [];
     const boughSpecs: Array<{ pts: number[][]; r0: number; r1: number }> = [
       { pts: [[-0.1, 2.4, -0.65], [-0.4, 4.4, -0.75], [-1.8, 6.8, -0.85], [-4.8, 9.8, -0.95], [-8.8, 13.2, -1.0], [-13.8, 16.8, -1.05]], r0: 1.08, r1: 0.24 },
       { pts: [[0.1, 2.4, -0.65], [0.4, 4.4, -0.75], [1.8, 6.8, -0.85], [4.8, 9.8, -0.95], [8.8, 13.2, -1.0], [13.8, 16.8, -1.05]], r0: 1.08, r1: 0.24 },
@@ -1329,9 +1409,12 @@ export function GenealogicalTree3D({
       { pts: [[0, 29.0, -0.9], [-0.6, 32.5, -0.92], [-3.2, 36.5, -0.95], [-6.8, 41.0, -0.97]], r0: 0.23, r1: 0.04 },
       { pts: [[0, 29.0, -0.9], [0.6, 32.5, -0.92], [3.2, 36.5, -0.95], [6.8, 41.0, -0.97]], r0: 0.23, r1: 0.04 },
     ];
-    boughSpecs.forEach((spec) => {
+    boughSpecs.forEach((spec, idx) => {
       const curve = new THREE.CatmullRomCurve3(spec.pts.map((p) => new THREE.Vector3(p[0], p[1], p[2])));
-      livingTreeGroup.add(new THREE.Mesh(buildSculptedBranchGeometry(curve, spec.r0, spec.r1, 22, 10, 0.05), barkMat));
+      genesisBranches.push({ curve, r0: spec.r0, r1: spec.r1 });
+      const bm = new THREE.Mesh(buildSculptedBranchGeometry(curve, spec.r0, spec.r1, 22, 10, 0.05), barkMat);
+      boughMeshes.push({ mesh: bm, delay: 0.14 + Math.min(0.18, idx * 0.012) });
+      livingTreeGroup.add(bm);
     });
 
     // Multi-tier foliage canopy (warm sunlit left crown + deeper shaded right canopy matching park sun)
@@ -1376,6 +1459,7 @@ export function GenealogicalTree3D({
       { x: 0, y: 43.6, z: -0.85, r: 5.6, mat: oliveFoliageMat },
     ];
 
+    const domeEntries: Array<{ mesh: THREE.Mesh; baseScale: THREE.Vector3; delay: number }> = [];
     foliageDomes.forEach((d, idx) => {
       const geo = new THREE.SphereGeometry(d.r, 24, 18);
       const p = geo.attributes.position;
@@ -1385,15 +1469,27 @@ export function GenealogicalTree3D({
         const vz = p.getZ(i);
         const wave =
           1.0 +
-          Math.sin(vx * 0.72 + idx * 1.3) * Math.cos(vy * 0.72 + vz * 0.65) * 0.12 +
-          Math.sin(vx * 1.9 + vy * 1.5) * Math.sin(vz * 1.9 + idx) * 0.055;
+          Math.sin(vx * 0.72 + idx * 1.3) * Math.cos(vy * 0.72 + vz * 0.65) * 0.14 +
+          Math.sin(vx * 1.9 + vy * 1.5) * Math.sin(vz * 1.9 + idx) * 0.06;
         p.setXYZ(i, vx * wave, vy * wave * 0.88, vz * wave);
       }
       geo.computeVertexNormals();
       const m = new THREE.Mesh(geo, d.mat);
-      const depthJitter = ((idx % 5) - 2) * 0.38;
-      m.position.set(d.x, d.y, d.z - 0.95 + depthJitter);
-      m.scale.set(1.06, 0.88, 0.56);
+      const depthJitter = ((idx % 5) - 2) * 0.42;
+      const xWobble = Math.sin(idx * 2.13) * 0.45;
+      const yWobble = Math.cos(idx * 1.71) * 0.32;
+      m.position.set(d.x + xWobble, d.y + yWobble, d.z - 0.95 + depthJitter);
+      // Mild tilt + plump rounded Z scale keeps every foliage cluster lush (never edge-on thin)
+      m.rotation.set(
+        Math.sin(idx * 1.37) * 0.16,
+        Math.sin(idx * 2.41) * 0.28,
+        Math.cos(idx * 0.93) * 0.22
+      );
+      const baseScale = new THREE.Vector3(1.12 + (idx % 3) * 0.04, 0.92 + ((idx + 1) % 3) * 0.03, 0.84);
+      m.scale.copy(baseScale);
+      const hNorm = THREE.MathUtils.clamp((d.y - 8) / 36, 0, 1);
+      const rNorm = THREE.MathUtils.clamp(Math.abs(d.x) / 26, 0, 1);
+      domeEntries.push({ mesh: m, baseScale, delay: 0.28 + hNorm * 0.2 + rNorm * 0.12 + (idx % 5) * 0.012 });
       canopyGroup.add(m);
     });
 
@@ -1412,6 +1508,7 @@ export function GenealogicalTree3D({
     const sprigMesh = new THREE.InstancedMesh(sprigGeo, sprigMat, totalSprigs);
     const dummy = new THREE.Object3D();
     const instColor = new THREE.Color();
+    const sprigEntries: Array<{ pos: THREE.Vector3; rot: THREE.Euler; scale: number; delay: number }> = [];
     let sprigIdx = 0;
 
     foliageDomes.forEach((d, dIdx) => {
@@ -1423,16 +1520,27 @@ export function GenealogicalTree3D({
         const sy = d.y + Math.sin(theta) * radial * 0.84;
         const sz = d.z - 0.6 + Math.sin(seed) * 1.35;
 
-        dummy.position.set(sx, sy, sz);
-        dummy.rotation.set(
+        const pos = new THREE.Vector3(sx, sy, sz);
+        const rot = new THREE.Euler(
           Math.sin(seed * 0.9) * 0.25,
           Math.cos(seed * 1.1) * 0.32,
           theta + Math.sin(seed) * 0.5
         );
         const scale = 0.72 + ((dIdx * 3 + j) % 5) * 0.12;
+        dummy.position.copy(pos);
+        dummy.rotation.copy(rot);
         dummy.scale.set(scale, scale, 1);
         dummy.updateMatrix();
         sprigMesh.setMatrixAt(sprigIdx, dummy.matrix);
+
+        const hNorm = THREE.MathUtils.clamp((sy - 8) / 36, 0, 1);
+        const rNorm = THREE.MathUtils.clamp(Math.abs(sx) / 26, 0, 1);
+        sprigEntries.push({
+          pos,
+          rot,
+          scale,
+          delay: 0.34 + hNorm * 0.2 + rNorm * 0.12 + (j % 4) * 0.015,
+        });
 
         // Upper-left sun-facing fronds catch warm golden sunset light; lower-right fronds stay rich shaded forest green
         const sunFactor = Math.max(0, Math.min(1, (-sx / 30 + (sy - 14) / 34) * 0.5 + 0.5));
@@ -1458,62 +1566,180 @@ export function GenealogicalTree3D({
     const acornBodyGeo = new THREE.SphereGeometry(0.24, 12, 10);
     acornBodyGeo.scale(1.0, 1.4, 1.0);
     const acornCapGeo = new THREE.CylinderGeometry(0.27, 0.16, 0.15, 12);
-    acornCoords.forEach(([ax, ay]) => {
+    const acornEntries: Array<{ group: THREE.Group; delay: number }> = [];
+    acornCoords.forEach(([ax, ay], idx) => {
       const g = new THREE.Group();
       g.add(new THREE.Mesh(acornBodyGeo, goldenAcornMat));
       const cap = new THREE.Mesh(acornCapGeo, acornCapMat);
       cap.position.y = 0.22;
       g.add(cap);
       g.position.set(ax, ay, -0.32);
+      const hNorm = THREE.MathUtils.clamp((ay - 8) / 34, 0, 1);
+      acornEntries.push({ group: g, delay: 0.44 + hNorm * 0.22 + (idx % 4) * 0.02 });
       canopyGroup.add(g);
     });
 
     livingTreeGroup.add(canopyGroup);
     scene.add(treeGroup);
 
-    // Warm Golden-Hour Sunlight Pollen Motes floating gently up through the crown.
-    // They live in a slab BEHIND the portrait plane (z ≤ SPARK_Z_MAX) so they never cover a card
-    // nor pass in front of the lens as huge blurry blobs when the camera is zoomed in.
-    const sparkCount = 260;
-    const sparkGeo = new THREE.BufferGeometry();
-    const sparkPos = new Float32Array(sparkCount * 3);
-    const sparkCol = new Float32Array(sparkCount * 3);
-    const sparkSpeed = new Float32Array(sparkCount);
-    const sparkPhase = new Float32Array(sparkCount);
-    for (let i = 0; i < sparkCount; i++) {
-      const r = 3 + Math.random() * 24;
-      const side = Math.random() < 0.5 ? -1 : 1;
-      sparkPos[i * 3] = side * r;
-      sparkPos[i * 3 + 1] = 0.6 + Math.random() * 45;
-      sparkPos[i * 3 + 2] = SPARK_Z_MIN + Math.random() * (SPARK_Z_MAX - SPARK_Z_MIN);
-      sparkSpeed[i] = 0.35 + Math.random() * 0.7;
-      sparkPhase[i] = Math.random() * Math.PI * 2;
-      if (i % 3 === 0) {
-        sparkCol[i * 3] = 1.0; sparkCol[i * 3 + 1] = 0.91; sparkCol[i * 3 + 2] = 0.62;
-      } else if (i % 3 === 1) {
-        sparkCol[i * 3] = 0.99; sparkCol[i * 3 + 1] = 0.82; sparkCol[i * 3 + 2] = 0.44;
-      } else {
-        sparkCol[i * 3] = 0.95; sparkCol[i * 3 + 1] = 0.96; sparkCol[i * 3 + 2] = 0.78;
+    // AAA GPU Orchard Genesis FX: partículas espirais formando o carvalho central, 4 árvores do pomar,
+    // ondas luminosas no gramado e raios de sol volumétricos (substitui o antigo loop de pólen na CPU).
+    const orchardFX: OrchardGenesisFX = buildOrchardGenesisSystem({
+      trunkCurve,
+      branches: genesisBranches,
+      domes: foliageDomes,
+      isCompact: showcaseMode || isCoarsePointer,
+      pixelRatio: currentPixelRatio,
+    });
+    scene.add(orchardFX.group);
+
+    // Controlador de Gênese + Nascimento dos Frutos
+    const GENESIS_DURATION = 6.2;
+    const FRUIT_STANDALONE_DURATION = 3.2;
+    const genesisState = {
+      started: !deferGenesisRef.current || reducedMotion,
+      progress: reducedMotion ? 1 : 0,
+      lockedSettled: reducedMotion,
+    };
+    let activeFruitBirth: { fx: FruitBirthFX; progress: number; duration: number } | null = null;
+    const fruitBirthGroup = new THREE.Group();
+    canopyGroup.add(fruitBirthGroup);
+
+    const disposeActiveFruitBirth = () => {
+      if (!activeFruitBirth) return;
+      fruitBirthGroup.remove(activeFruitBirth.fx.group);
+      activeFruitBirth.fx.dispose();
+      activeFruitBirth = null;
+    };
+
+    const startFruitBirthFX = (targets?: GenesisFruitTarget[], duration = FRUIT_STANDALONE_DURATION) => {
+      disposeActiveFruitBirth();
+      const list =
+        targets && targets.length > 0
+          ? targets
+          : fruitsRef.current.map((f) => ({
+              index: f.fruitIndex,
+              x: f.baseX,
+              y: f.baseY,
+              z: f.baseZ,
+              originX: f.originX,
+              originY: f.originY,
+              originZ: f.originZ,
+              tier: f.tier,
+              isGuardian: f.isGuardian,
+            }));
+      if (list.length === 0 || reducedMotion) return;
+      const fx = buildFruitBirthSystem({
+        fruits: list,
+        isCompact: showcaseMode || isCoarsePointer,
+        pixelRatio: currentPixelRatio,
+      });
+      fruitBirthGroup.add(fx.group);
+      activeFruitBirth = { fx, progress: 0, duration };
+      // Esconde cada card até o momento em que suas partículas convergem
+      fruitsRef.current.forEach((f) => {
+        if (list.some((t) => t.index === f.fruitIndex)) {
+          f.mesh.scale.setScalar(0.001);
+          const mat = f.mesh.material as THREE.MeshBasicMaterial;
+          mat.opacity = 0;
+        }
+      });
+    };
+
+    // Cores naturais para resfriamento do emissivo após o ápice dourado da gênese
+    const barkEmissiveBase = new THREE.Color(0x221206);
+    const barkEmissiveGold = new THREE.Color(0xb8741e);
+    const sunlitEmissiveBase = new THREE.Color(0x1a280a);
+    const deepEmissiveBase = new THREE.Color(0x0e1c0a);
+    const oliveEmissiveBase = new THREE.Color(0x242609);
+    const foliageEmissiveGold = new THREE.Color(0x4d7c1e);
+
+    const applyTreeGenesisPose = (p: number) => {
+      const rootGrow = orchardFX.getPartProgress(p, 0.02, 0.24);
+      rootMeshes.forEach((rm) => {
+        const s = Math.max(0.001, easeOutBack(rootGrow, 1.05));
+        rm.scale.set(s, s, s);
+      });
+      const trunkGrow = orchardFX.getPartProgress(p, 0.04, 0.34);
+      const tY = Math.max(0.001, 1 - Math.pow(1 - trunkGrow, 2.4));
+      // Tronco já nasce encorpado na base (nunca parece um palito fino)
+      const tXZ = Math.max(0.001, 1 - Math.pow(1 - Math.min(1, trunkGrow * 2.1), 3));
+      trunkMesh.scale.set(tXZ, tY, tXZ);
+      boughMeshes.forEach((bm) => {
+        const bg = orchardFX.getPartProgress(p, bm.delay * 0.72, bm.delay * 0.72 + 0.26);
+        const bs = Math.max(0.001, easeOutBack(bg, 1.0));
+        bm.mesh.scale.set(bs, bs, bs);
+      });
+
+      // Sombra no gramado acende suave junto com as raízes
+      groundShadowMat.opacity = 0.84 * orchardFX.getPartProgress(p, 0.06, 0.38);
+      coreShadowMat.opacity = 0.9 * orchardFX.getPartProgress(p, 0.06, 0.38);
+
+      // Copas florescem cluster por cluster logo atrás das partículas de folha (stagger compacto p/ nunca parecer solto)
+      domeEntries.forEach((de) => {
+        const compactDelay = 0.2 + (de.delay - 0.28) * 0.65;
+        const dg = orchardFX.getPartProgress(p, compactDelay, compactDelay + 0.26);
+        const ds = dg <= 0.001 ? 0.001 : easeOutBack(dg, 1.24);
+        de.mesh.scale.set(de.baseScale.x * ds, de.baseScale.y * ds, de.baseScale.z * ds);
+      });
+
+      // Ramos folhosos recortados acompanham a onda da copa
+      for (let i = 0; i < sprigEntries.length; i++) {
+        const se = sprigEntries[i];
+        const compactDelay = 0.24 + (se.delay - 0.34) * 0.65;
+        const sg = orchardFX.getPartProgress(p, compactDelay, compactDelay + 0.22);
+        const ss = sg <= 0.001 ? 0.001 : se.scale * easeOutBack(sg, 1.2);
+        dummy.position.copy(se.pos);
+        dummy.rotation.copy(se.rot);
+        dummy.scale.set(ss, ss, 1);
+        dummy.updateMatrix();
+        sprigMesh.setMatrixAt(i, dummy.matrix);
       }
-    }
-    const sparkPosAttr = new THREE.BufferAttribute(sparkPos, 3);
-    sparkPosAttr.setUsage(THREE.DynamicDrawUsage);
-    sparkGeo.setAttribute('position', sparkPosAttr);
-    sparkGeo.setAttribute('color', new THREE.BufferAttribute(sparkCol, 3));
-    const sparksSystem = new THREE.Points(
-      sparkGeo,
-      new THREE.PointsMaterial({
-        size: 0.48,
-        map: pbr.bokehTex,
-        vertexColors: true,
-        transparent: true,
-        opacity: 0.6,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      })
-    );
-    sparksSystem.frustumCulled = false;
-    scene.add(sparksSystem);
+      sprigMesh.instanceMatrix.needsUpdate = true;
+
+      // Bolotas douradas pipocam no topo da copa recém-florescida
+      acornEntries.forEach((ae) => {
+        const ag = orchardFX.getPartProgress(p, ae.delay * 0.8, ae.delay * 0.8 + 0.16);
+        const as = ag <= 0.001 ? 0.001 : easeOutBack(ag, 1.65);
+        ae.group.scale.setScalar(as);
+      });
+
+      // Brilho dourado suave esfria rápido até a casca e folhagem verde-esmeralda naturais
+      const barkGlow = Math.sin(orchardFX.getPartProgress(p, 0.04, 0.56) * Math.PI);
+      barkMat.emissive.copy(barkEmissiveBase).lerp(barkEmissiveGold, barkGlow * 0.72);
+      barkMat.emissiveIntensity = 0.14 + barkGlow * 0.58;
+
+      const folGlow = Math.sin(orchardFX.getPartProgress(p, 0.2, 0.78) * Math.PI);
+      sunlitFoliageMat.emissive.copy(sunlitEmissiveBase).lerp(foliageEmissiveGold, folGlow * 0.55);
+      sunlitFoliageMat.emissiveIntensity = 0.08 + folGlow * 0.22;
+      deepFoliageMat.emissive.copy(deepEmissiveBase).lerp(foliageEmissiveGold, folGlow * 0.45);
+      deepFoliageMat.emissiveIntensity = 0.07 + folGlow * 0.18;
+      oliveFoliageMat.emissive.copy(oliveEmissiveBase).lerp(foliageEmissiveGold, folGlow * 0.6);
+      oliveFoliageMat.emissiveIntensity = 0.09 + folGlow * 0.24;
+      goldenAcornMat.emissiveIntensity = 0.5 + folGlow * 0.85;
+    };
+
+    let fruitBirthTriggeredForGenesis = reducedMotion;
+
+    const resetGenesisAnimation = () => {
+      if (reducedMotion) return;
+      disposeActiveFruitBirth();
+      genesisState.started = true;
+      genesisState.progress = 0;
+      genesisState.lockedSettled = false;
+      fruitBirthTriggeredForGenesis = false;
+      applyTreeGenesisPose(0);
+      fruitsRef.current.forEach((f) => {
+        f.mesh.scale.setScalar(0.001);
+        (f.mesh.material as THREE.MeshBasicMaterial).opacity = 0;
+      });
+      if (soulWebLinesRef.current) {
+        (soulWebLinesRef.current.material as THREE.LineBasicMaterial).opacity = 0;
+      }
+    };
+
+    // Estado inicial da árvore (em gênese começa emergindo das partículas; com reduced-motion inicia completa)
+    applyTreeGenesisPose(reducedMotion ? 1 : 0);
 
     // Soul network group (holds cards + filaments)
     const soulNetworkGroup = new THREE.Group();
@@ -1650,7 +1876,13 @@ export function GenealogicalTree3D({
       setShowGestureHint(false);
     };
 
-    sceneApiRef.current = { getHomeView, getFruitView, zoomBy };
+    sceneApiRef.current = {
+      getHomeView,
+      getFruitView,
+      zoomBy,
+      replayGenesis: resetGenesisAnimation,
+      triggerFruitBirth: (targets) => startFruitBirthFX(targets, FRUIT_STANDALONE_DURATION),
+    };
 
     // ---------------------------------------------------------------------------------------------
     // Pointer interaction
@@ -1671,7 +1903,10 @@ export function GenealogicalTree3D({
       setNdcFromClient(mouse, clientX, clientY);
       camera.updateMatrixWorld();
       raycaster.setFromCamera(mouse, camera);
-      const meshes = fruitsRef.current.map((f) => f.mesh);
+      const meshes = fruitsRef.current
+        .filter((f) => (f.mesh.material as THREE.MeshBasicMaterial).opacity > 0.45)
+        .map((f) => f.mesh);
+      if (meshes.length === 0) return null;
       const hits = raycaster.intersectObjects(meshes, false);
       if (hits.length > 0) {
         const idx = hits[0].object.userData?.fruitIndex;
@@ -1812,9 +2047,14 @@ export function GenealogicalTree3D({
         ? new IntersectionObserver(
             (entries) => {
               const entry = entries[entries.length - 1];
-              if (entry) isInView = entry.isIntersecting;
+              if (entry) {
+                isInView = entry.isIntersecting;
+                if (entry.isIntersecting && !genesisState.started && !reducedMotion) {
+                  genesisState.started = true;
+                }
+              }
             },
-            { threshold: 0.01 }
+            { threshold: 0.08 }
           )
         : null;
     intersectionObserver?.observe(container);
@@ -1885,6 +2125,30 @@ export function GenealogicalTree3D({
         camera.lookAt(controls.target);
       }
 
+      // Atualiza a Gênese do Pomar & da Árvore da Vida (GPU shaders)
+      const timelineDt = Math.min(rawDt, 0.12);
+      if (genesisState.started && !genesisState.lockedSettled) {
+        genesisState.progress = Math.min(1, genesisState.progress + timelineDt / GENESIS_DURATION);
+        applyTreeGenesisPose(genesisState.progress);
+
+        // Ato III: assim que a copa abre, as fitas de partículas convergem formando os frutos/retratos
+        if (
+          genesisState.progress >= 0.3 &&
+          !fruitBirthTriggeredForGenesis &&
+          fruitsRef.current.length > 0
+        ) {
+          fruitBirthTriggeredForGenesis = true;
+          hasPlayedInitialBirthRef.current = true;
+          startFruitBirthFX(undefined, 3.6);
+        }
+
+        if (genesisState.progress >= 1) {
+          genesisState.lockedSettled = true;
+          applyTreeGenesisPose(1);
+        }
+      }
+      orchardFX.update(elapsed, genesisState.progress, reducedMotion);
+
       const time = elapsed * 1.4;
       goldenCanopyLight.intensity = 1.85 + Math.sin(time * 1.3) * 0.22;
       heartCoreLight.intensity = 1.65 + Math.sin(time * 1.6) * 0.22;
@@ -1896,31 +2160,45 @@ export function GenealogicalTree3D({
       canopyGroup.rotation.z = Math.sin(time * 0.95 + 0.4) * 0.006;
       canopyGroup.position.y = Math.sin(time * 1.25) * 0.025;
 
-      // Pollen drifts upward with a soft side-to-side flutter and recycles at the crown top
-      for (let i = 0; i < sparkCount; i++) {
-        const iy = i * 3 + 1;
-        sparkPos[iy] += sparkSpeed[i] * dt;
-        sparkPos[i * 3] += Math.sin(elapsed * 0.7 + sparkPhase[i]) * 0.18 * dt;
-        if (sparkPos[iy] > 47) {
-          sparkPos[iy] = 0.4;
-          sparkPos[i * 3] = (Math.random() < 0.5 ? -1 : 1) * (3 + Math.random() * 24);
+      // Atualiza nascimento dos frutos (partículas em dupla hélice + clarões estelares + anéis de choque)
+      let birthStates: Map<number, { scale: number; opacity: number; glow: number }> | null = null;
+      if (activeFruitBirth) {
+        activeFruitBirth.progress += timelineDt / activeFruitBirth.duration;
+        birthStates = activeFruitBirth.fx.update(elapsed, activeFruitBirth.progress);
+        if (activeFruitBirth.fx.isDone(activeFruitBirth.progress)) {
+          disposeActiveFruitBirth();
         }
       }
-      sparkPosAttr.needsUpdate = true;
 
       if (soulWebLinesRef.current) {
         const mat = soulWebLinesRef.current.material as THREE.LineBasicMaterial;
-        mat.opacity = 0.28 + Math.sin(time * 2.2) * 0.09;
+        const baseOpacity = 0.28 + Math.sin(time * 2.2) * 0.09;
+        const webFade = reducedMotion ? 1 : orchardFX.getPartProgress(genesisState.progress, 0.5, 0.92);
+        mat.opacity = baseOpacity * webFade;
       }
 
-      // Portrait cards: gentle bob + eased hover lift/scale
+      // Portrait cards: enquanto aguardam o Ato III ficam invisíveis; no nascimento usam escala elástica;
+      // depois mantêm flutuação suave + hover elástico.
       const hoverLerp = 1 - Math.exp(-dt * 14);
+      const awaitingBirth = !reducedMotion && genesisState.progress < 0.3 && !activeFruitBirth;
       fruitsRef.current.forEach((f) => {
         f.hoverMix += ((f.isHovered ? 1 : 0) - f.hoverMix) * hoverLerp;
         const ph = f.baseX * 0.28 + f.baseY * 0.18;
         const bob = Math.sin(time * 1.35 + ph) * 0.03 * (1 - f.hoverMix);
-        f.mesh.position.set(f.baseX, f.baseY + bob, f.baseZ + 0.35 * f.hoverMix);
-        f.mesh.scale.setScalar(1 + 0.09 * f.hoverMix);
+        const cardMat = f.mesh.material as THREE.MeshBasicMaterial;
+        const birth = birthStates?.get(f.fruitIndex);
+        if (birth) {
+          f.mesh.position.set(f.baseX, f.baseY + bob, f.baseZ + 0.35 * f.hoverMix + birth.glow * 0.28);
+          f.mesh.scale.setScalar(Math.max(0.001, birth.scale) * (1 + 0.09 * f.hoverMix));
+          cardMat.opacity = birth.opacity;
+        } else if (awaitingBirth) {
+          f.mesh.scale.setScalar(0.001);
+          cardMat.opacity = 0;
+        } else {
+          f.mesh.position.set(f.baseX, f.baseY + bob, f.baseZ + 0.35 * f.hoverMix);
+          f.mesh.scale.setScalar(1 + 0.09 * f.hoverMix);
+          cardMat.opacity = 1;
+        }
       });
 
       renderer.render(scene, camera);
@@ -1957,6 +2235,8 @@ export function GenealogicalTree3D({
       controls.removeEventListener('start', onControlStart);
       controls.dispose();
       sceneApiRef.current = null;
+      disposeActiveFruitBirth();
+      orchardFX.dispose();
 
       // Free every GPU resource (geometries, materials, textures incl. portrait canvases) — the old
       // cleanup only released the renderer, leaking the whole oak on every visit to the page.
@@ -2005,6 +2285,7 @@ export function GenealogicalTree3D({
     const group = soulNetworkGroupRef.current;
     if (!group) return;
 
+    const prevIds = new Set(fruitsRef.current.map((f) => f.member.id));
     // Clean previous
     fruitsRef.current.forEach((f) => {
       group.remove(f.mesh);
@@ -2033,6 +2314,8 @@ export function GenealogicalTree3D({
       twigColors.push(colWood.r, colWood.g, colWood.b, colGold.r, colGold.g, colGold.b);
     };
 
+    const newTargets: GenesisFruitTarget[] = [];
+
     for (let idx = 0; idx < activeFamily.length; idx++) {
       const member = activeFamily[idx];
       const pos = positions[idx];
@@ -2040,24 +2323,21 @@ export function GenealogicalTree3D({
 
       const isGuardian = guardianKeyId === member.id || Boolean(member.isGuardian);
       const { mesh } = createGenealogicalCardMesh(member, idx, isGuardian, pos);
+      const cardMat = mesh.material as THREE.MeshBasicMaterial;
+      if (!hasPlayedInitialBirthRef.current) {
+        mesh.scale.setScalar(0.001);
+        cardMat.opacity = 0;
+      }
       group.add(mesh);
-
-      fruitsRef.current.push({
-        mesh,
-        member,
-        fruitIndex: idx,
-        baseX: pos.x,
-        baseY: pos.y,
-        baseZ: pos.z,
-        isHovered: false,
-        hoverMix: 0,
-        isGuardian,
-      });
 
       const currentTier = pos.item?.tierInfo?.tier ?? 3;
       const cardHalfH = 1.12;
+      let originX = pos.x * 0.4;
+      let originY = 3.2;
+      let originZ = pos.z - 0.25;
+
       if (currentTier === 0 || activeFamily.length === 1) {
-        addTwig(new THREE.Vector3(pos.x * 0.4, 3.2, pos.z - 0.25), new THREE.Vector3(pos.x, pos.y - cardHalfH, pos.z - 0.15));
+        addTwig(new THREE.Vector3(originX, originY, originZ), new THREE.Vector3(pos.x, pos.y - cardHalfH, pos.z - 0.15));
       } else {
         const lowerTier = positions.filter((lp) => lp && lp.item?.tierInfo?.tier === currentTier - 1);
         if (lowerTier.length > 0) {
@@ -2070,13 +2350,46 @@ export function GenealogicalTree3D({
               nearest = lp;
             }
           });
+          originX = nearest.x;
+          originY = nearest.y + cardHalfH;
+          originZ = nearest.z - 0.15;
           addTwig(
-            new THREE.Vector3(nearest.x, nearest.y + cardHalfH, nearest.z - 0.15),
+            new THREE.Vector3(originX, originY, originZ),
             new THREE.Vector3(pos.x, pos.y - cardHalfH, pos.z - 0.15)
           );
         } else {
-          addTwig(new THREE.Vector3(pos.x * 0.4, 3.2, pos.z - 0.25), new THREE.Vector3(pos.x, pos.y - cardHalfH, pos.z - 0.15));
+          addTwig(new THREE.Vector3(originX, originY, originZ), new THREE.Vector3(pos.x, pos.y - cardHalfH, pos.z - 0.15));
         }
+      }
+
+      fruitsRef.current.push({
+        mesh,
+        member,
+        fruitIndex: idx,
+        baseX: pos.x,
+        baseY: pos.y,
+        baseZ: pos.z,
+        originX,
+        originY,
+        originZ,
+        tier: currentTier,
+        isHovered: false,
+        hoverMix: 0,
+        isGuardian,
+      });
+
+      if (!prevIds.has(member.id)) {
+        newTargets.push({
+          index: idx,
+          x: pos.x,
+          y: pos.y,
+          z: pos.z,
+          originX,
+          originY,
+          originZ,
+          tier: currentTier,
+          isGuardian,
+        });
       }
     }
 
@@ -2087,12 +2400,17 @@ export function GenealogicalTree3D({
       const twigMat = new THREE.LineBasicMaterial({
         vertexColors: true,
         transparent: true,
-        opacity: 0.38,
+        opacity: hasPlayedInitialBirthRef.current ? 0.38 : 0,
         depthWrite: false,
       });
       const lines = new THREE.LineSegments(twigGeo, twigMat);
       group.add(lines);
       soulWebLinesRef.current = lines;
+    }
+
+    // Após a gênese inicial, adicionar um familiar ou alternar Simular 50 dispara o efeito de nascimento dos frutos
+    if (hasPlayedInitialBirthRef.current && newTargets.length > 0) {
+      sceneApiRef.current?.triggerFruitBirth(newTargets);
     }
 
     if (initialFocusMemberId) {
@@ -2166,13 +2484,26 @@ export function GenealogicalTree3D({
   return (
     <div className="space-y-6 min-w-0">
       {/* 3D CANVAS SHELL */}
-      <div className="relative w-full h-[calc(100vh-118px)] min-h-[540px] max-h-[760px] rounded-3xl overflow-hidden border border-amber-200/20 shadow-2xl bg-[#1a2416]">
+      <div
+        className={`relative w-full ${
+          canvasHeightClass || 'h-[calc(100vh-118px)] min-h-[540px] max-h-[760px]'
+        } rounded-3xl overflow-hidden border border-amber-200/20 shadow-2xl bg-[#1a2416]`}
+      >
         {/* Instant-load fallback while the 3D WebGL park backdrop texture loads (crop synced in JS with the 3D plane) */}
         <div
           ref={fallbackBgRef}
           className="pointer-events-none absolute inset-0 z-0 bg-cover bg-center bg-no-repeat transition-opacity duration-500"
           style={{ backgroundImage: "url('/img/tree-park-bg.jpg')" }}
         />
+        {webglUnavailable && (
+          <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-slate-950/65 backdrop-blur-sm p-6 text-center text-white">
+            <TreePine className="w-10 h-10 text-amber-300 mb-3" />
+            <p className="text-base font-bold">Árvore Genealógica 3D</p>
+            <p className="text-xs text-slate-200/85 max-w-sm mt-1">
+              Seu navegador está com aceleração gráfica 3D (WebGL) desativada. Ative-a para explorar o carvalho interativo completo.
+            </p>
+          </div>
+        )}
         {/* Subtle warm golden-hour sunlight cohesion glaze */}
         <div
           className="pointer-events-none absolute inset-0 z-[11]"
@@ -2188,7 +2519,7 @@ export function GenealogicalTree3D({
           <div className="min-w-0 max-w-md rounded-2xl bg-slate-950/50 border border-white/15 backdrop-blur-md px-3.5 py-2.5 shadow-lg">
             <div className="flex items-center gap-2 mb-0.5">
               <Badge className="bg-primary/25 text-sky-200 border border-sky-400/40 text-[10px] uppercase tracking-wider">
-                Minha Herança Digital
+                {labels?.brandBadge || (showcaseMode ? 'Demonstração 3D' : 'Minha Herança Digital')}
               </Badge>
               <span className="text-[11px] text-amber-200 font-semibold">
                 {activeFamily.length} membro{activeFamily.length === 1 ? '' : 's'}
@@ -2196,7 +2527,7 @@ export function GenealogicalTree3D({
             </div>
             <div className="flex items-center gap-2">
               <h2 className="text-base sm:text-xl font-black text-white tracking-tight leading-tight">
-                Árvore Genealógica 3D
+                {labels?.title || 'Árvore Genealógica 3D'}
               </h2>
               <BetaBadge
                 size="xs"
@@ -2204,7 +2535,8 @@ export function GenealogicalTree3D({
               />
             </div>
             <p className="hidden lg:block text-[11px] text-slate-200/85 mt-0.5 leading-snug">
-              Clique em qualquer retrato para aproximar e explorar quem veio antes e depois.
+              {labels?.subtitle ||
+                'Clique em qualquer retrato para aproximar e explorar quem veio antes e depois.'}
             </p>
           </div>
 
@@ -2275,7 +2607,11 @@ export function GenealogicalTree3D({
               className="h-8 px-2.5 sm:px-3 rounded-xl bg-slate-950/65 hover:bg-slate-950/80 border-amber-400/55 text-amber-200 text-xs font-semibold shadow-md backdrop-blur-md"
             >
               <Sparkles className="w-3.5 h-3.5 mr-1.5 shrink-0" />
-              <span>{simMode ? 'Minha Família' : 'Simular 50'}</span>
+              <span>
+                {simMode
+                  ? labels?.myFamilyBtn || (showcaseMode ? 'Ver 16' : 'Minha Família')
+                  : labels?.simulateBtn || 'Simular 50'}
+              </span>
             </Button>
 
             <Button
@@ -2285,7 +2621,7 @@ export function GenealogicalTree3D({
               className="h-8 px-2.5 sm:px-3 rounded-xl button-glow text-xs font-bold"
             >
               <PlusCircle className="w-3.5 h-3.5 mr-1.5 shrink-0" />
-              <span>Familiar</span>
+              <span>{labels?.addBtn || (showcaseMode ? 'Criar Minha' : 'Familiar')}</span>
             </Button>
 
             <Button
@@ -2316,6 +2652,16 @@ export function GenealogicalTree3D({
 
         {/* Navigation Dock */}
         <div className="absolute right-3 bottom-4 sm:bottom-auto sm:top-1/2 sm:-translate-y-1/2 z-20 flex flex-col gap-1.5 bg-[#0d111a]/85 border border-white/15 backdrop-blur-md p-1.5 rounded-2xl shadow-xl">
+          <button
+            type="button"
+            onClick={replayGenesis}
+            title={labels?.replayGenesis || 'Rever nascimento do pomar (partículas)'}
+            aria-label={labels?.replayGenesis || 'Rever nascimento do pomar'}
+            className="w-8 h-8 rounded-xl bg-amber-500/15 hover:bg-amber-500/30 border border-amber-400/35 text-amber-300 hover:text-amber-100 flex items-center justify-center transition-colors"
+          >
+            <Wand2 className="w-4 h-4" />
+          </button>
+          <div className="h-px bg-white/10 mx-1" />
           <button
             type="button"
             onClick={() => zoomCamera(true)}
@@ -2411,28 +2757,42 @@ export function GenealogicalTree3D({
             )}
 
             <div className="flex items-center gap-2">
-              {!activeMember.isSimulated && (
+              {showcaseMode ? (
                 <Button
                   type="button"
                   size="sm"
-                  onClick={() => onOpenTimeline(activeMember)}
+                  onClick={onAddMember}
                   className="flex-1 button-glow text-xs font-bold"
                 >
-                  <BookOpen className="w-3.5 h-3.5 mr-1.5" />
-                  Linha do Tempo
+                  <PlusCircle className="w-3.5 h-3.5 mr-1.5" />
+                  {labels?.addBtn || 'Criar Minha Árvore 3D'}
                 </Button>
-              )}
-              {activeMember.isDigitalRelative && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => onOpenChat(activeMember)}
-                  className="bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300 text-xs"
-                >
-                  <MessageCircle className="w-3.5 h-3.5 mr-1" />
-                  Conversar
-                </Button>
+              ) : (
+                <>
+                  {!activeMember.isSimulated && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => onOpenTimeline(activeMember)}
+                      className="flex-1 button-glow text-xs font-bold"
+                    >
+                      <BookOpen className="w-3.5 h-3.5 mr-1.5" />
+                      {labels?.timelineBtn || 'Linha do Tempo'}
+                    </Button>
+                  )}
+                  {activeMember.isDigitalRelative && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => onOpenChat(activeMember)}
+                      className="bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300 text-xs"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5 mr-1" />
+                      {labels?.chatBtn || 'Conversar'}
+                    </Button>
+                  )}
+                </>
               )}
             </div>
 
@@ -2459,7 +2819,7 @@ export function GenealogicalTree3D({
         )}
 
         {/* Scroll Hint to Fio da Vida */}
-        {showScrollHint && (
+        {showScrollHint && !hideLineagePanel && (
           <button
             type="button"
             onClick={() => fioPanelRef.current?.scrollIntoView({ behavior: 'smooth' })}
@@ -2479,18 +2839,26 @@ export function GenealogicalTree3D({
         <div
           aria-hidden={!showGestureHint || activeFruitIndex !== null}
           className={`pointer-events-none absolute bottom-4 left-4 sm:bottom-6 sm:left-6 z-20 flex items-center gap-2 rounded-full bg-slate-950/65 border border-white/15 backdrop-blur-md px-3.5 py-1.5 text-[11px] text-slate-100 shadow-lg whitespace-nowrap transition-all duration-700 ${
-            showGestureHint && activeFruitIndex === null && !showScrollHint
+            showGestureHint && activeFruitIndex === null && (!showScrollHint || hideLineagePanel)
               ? 'opacity-100 translate-y-0'
               : 'opacity-0 translate-y-2'
           }`}
         >
           <Hand className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-          <span className="hidden lg:inline">Arraste para explorar • Role para aproximar • Clique num retrato</span>
-          <span className="lg:hidden">Arraste • Pinça/roda para zoom • Toque num retrato</span>
+          <span className="hidden lg:inline">
+            {labels?.gestureDesktop || 'Arraste para explorar • Role para aproximar • Clique num retrato'}
+          </span>
+          <span className="lg:hidden">
+            {labels?.gestureMobile || 'Arraste • Pinça/roda para zoom • Toque num retrato'}
+          </span>
         </div>
 
         {/* Legend */}
-        <div className="absolute bottom-6 right-6 z-20 hidden md:flex items-center gap-4 bg-[#090b12]/80 backdrop-blur-md px-4 py-2 rounded-xl border border-white/10 text-[11px] text-slate-300">
+        <div
+          className={`absolute bottom-5 ${
+            showcaseMode ? 'right-6 lg:right-24' : 'right-6'
+          } z-20 hidden md:flex items-center gap-4 bg-[#090b12]/80 backdrop-blur-md px-4 py-2 rounded-xl border border-white/10 text-[11px] text-slate-300`}
+        >
           <div className="flex items-center gap-1.5">
             <span className="w-2.5 h-2.5 rounded-full bg-amber-400" />
             <span>Gerações & Membros</span>
@@ -2512,6 +2880,7 @@ export function GenealogicalTree3D({
       {/* =====================================================================
           O FIO DA VIDA — LINHA DE GERAÇÕES (QUEM VEIO ANTES & DEPOIS)
          ===================================================================== */}
+      {!hideLineagePanel && (
       <div
         ref={fioPanelRef}
         key={fioSurgeKey}
@@ -2864,6 +3233,7 @@ export function GenealogicalTree3D({
           </button>
         </div>
       </div>
+      )}
     </div>
   );
 }

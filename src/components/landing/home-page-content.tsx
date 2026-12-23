@@ -7,9 +7,9 @@ import { LandingFooter } from "@/components/landing/footer";
 import { TrackedCta } from "@/components/landing/tracked-cta";
 import {
   AvatarDigitalPreview,
-  GenealogicalTreePreview,
   HomeFaqAccordion,
 } from "@/components/landing/home-interactive-showcases";
+import { PublicTree3DShowcase } from "@/components/landing/public-tree-3d-showcase";
 import { cn } from "@/lib/utils";
 import { useHomeLocale } from "@/context/home-locale-context";
 import { BetaBadge } from "@/components/ui/beta-badge";
@@ -280,69 +280,77 @@ export function HomePageContent() {
           id="arvore-genealogica"
           className="w-full py-20 md:py-28 bg-card/30 border-y border-border/50 scroll-mt-20"
         >
-          <div className="container mx-auto px-4 md:px-6 max-w-6xl">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-center">
-              {/* Left Interactive Tree Preview */}
-              <div className="lg:col-span-7 order-2 lg:order-1">
-                <GenealogicalTreePreview />
+          <div className="container mx-auto px-4 md:px-6 max-w-7xl space-y-10">
+            {/* Header Copy */}
+            <div className="max-w-3xl mx-auto text-center space-y-5">
+              <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-full bg-emerald-500/10 border border-emerald-500/30 px-3.5 py-1 text-xs font-semibold text-emerald-500">
+                <TreePine className="w-3.5 h-3.5" />
+                <span>{t.treeSection.badge}</span>
+                <BetaBadge size="xs" />
               </div>
 
-              {/* Right Copy */}
-              <div className="lg:col-span-5 order-1 lg:order-2 space-y-6">
-                <div className="inline-flex flex-wrap items-center gap-2 rounded-full bg-emerald-500/10 border border-emerald-500/30 px-3.5 py-1 text-xs font-semibold text-emerald-500">
-                  <TreePine className="w-3.5 h-3.5" />
-                  <span>{t.treeSection.badge}</span>
-                  <BetaBadge size="xs" />
-                </div>
+              <h2 className="text-3xl sm:text-5xl font-black tracking-tight leading-tight">
+                {t.treeSection.title}
+              </h2>
 
-                <h2 className="text-3xl sm:text-4xl font-black tracking-tight leading-tight">
-                  {t.treeSection.title}
-                </h2>
+              <p className="text-muted-foreground text-sm sm:text-base leading-relaxed max-w-2xl mx-auto">
+                {t.treeSection.description}
+              </p>
 
-                <p className="text-muted-foreground text-sm sm:text-base leading-relaxed">
-                  {t.treeSection.description}
-                </p>
-
-                <div className="space-y-3.5 pt-1">
-                  {t.treeSection.features.map((item, idx) => {
-                    const Icon = TREE_FEATURE_ICONS[idx] || TreePine;
-                    return (
-                      <div key={item.title} className="flex items-start gap-3.5">
-                        <div className="w-9 h-9 rounded-xl bg-emerald-500/10 text-emerald-500 flex items-center justify-center shrink-0 mt-0.5">
-                          <Icon className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <h3 className="text-sm font-bold text-foreground">
-                            {item.title}
-                          </h3>
-                          <p className="text-xs sm:text-sm text-muted-foreground mt-0.5 leading-relaxed">
-                            {item.desc}
-                          </p>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                <div className="pt-2 flex flex-wrap items-center gap-3">
-                  <TrackedCta
-                    href="/signup?plan=mensal"
-                    eventName="tree_showcase_cta"
-                    location="tree_section"
-                    variant="outline"
-                    className="rounded-xl px-6 font-semibold border-emerald-500/40 hover:bg-emerald-500/10"
-                  >
-                    <span>{t.treeSection.cta}</span>
-                    <ArrowRight className="ml-2 h-4 w-4" />
-                  </TrackedCta>
-                  <Link
-                    href="/arvore-genealogica-3d"
-                    className="text-xs sm:text-sm font-medium text-muted-foreground hover:text-emerald-500 underline-offset-4 hover:underline"
-                  >
-                    {t.treeSection.learnMore}
-                  </Link>
-                </div>
+              <div className="pt-1 flex flex-wrap items-center justify-center gap-3">
+                <TrackedCta
+                  href="/signup?plan=mensal"
+                  eventName="tree_showcase_cta"
+                  location="tree_section"
+                  variant="outline"
+                  className="rounded-xl px-6 font-semibold border-emerald-500/40 hover:bg-emerald-500/10"
+                >
+                  <span>{t.treeSection.cta}</span>
+                  <ArrowRight className="ml-2 h-4 w-4" />
+                </TrackedCta>
+                <Link
+                  href="/arvore-genealogica-3d"
+                  className="text-xs sm:text-sm font-medium text-muted-foreground hover:text-emerald-500 underline-offset-4 hover:underline"
+                >
+                  {t.treeSection.learnMore}
+                </Link>
               </div>
+            </div>
+
+            {/* Full-Width Real Interactive 3D Tree of Life & Orchard Genesis */}
+            <PublicTree3DShowcase
+              hideLineagePanel
+              lazyMount
+              canvasHeightClass="h-[520px] sm:h-[600px] lg:h-[660px]"
+              labels={{
+                title: t.treePreview.title.split('•')[0]?.trim() || 'Árvore Genealógica 3D',
+                subtitle: t.treePreview.subtitle,
+              }}
+            />
+
+            {/* Feature Strip Underneath */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-5 pt-2">
+              {t.treeSection.features.map((item, idx) => {
+                const Icon = TREE_FEATURE_ICONS[idx] || TreePine;
+                return (
+                  <div
+                    key={item.title}
+                    className="flex items-start gap-3.5 rounded-2xl border border-border/60 bg-background/50 p-5"
+                  >
+                    <div className="w-9 h-9 rounded-xl bg-emerald-500/10 text-emerald-500 flex items-center justify-center shrink-0 mt-0.5">
+                      <Icon className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold text-foreground">
+                        {item.title}
+                      </h3>
+                      <p className="text-xs sm:text-sm text-muted-foreground mt-0.5 leading-relaxed">
+                        {item.desc}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         </section>
